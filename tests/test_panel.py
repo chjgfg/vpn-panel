@@ -181,6 +181,24 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(cfg['PANEL_PREFIX'],'test-panel01234567')
             self.assertEqual(launcher.panel_url(cfg),'http://127.0.0.1:18761/test-panel01234567/')
 
+    def test_panel_host_settings(self):
+        with patch.object(s,'ROOT') as root:
+            env=root/'.env'
+            env.is_symlink.return_value=False
+            env.stat.return_value=Mock(st_uid=0,st_mode=0o600)
+            base='SERVER_IP=192.0.2.7\nPANEL_PORT=8087\nPANEL_PREFIX=test-panel\nPANEL_PASSWORD=test\n'
+            env.read_text.return_value=base
+            self.assertEqual(s.settings()['PANEL_HOST'],'127.0.0.1')
+            env.read_text.return_value=base+'PANEL_HOST=0.0.0.0'
+            cfg=s.settings()
+            self.assertEqual((cfg['PANEL_HOST'],cfg['SERVER_IP']),('0.0.0.0','192.0.2.7'))
+            self.assertEqual(launcher.panel_url(s.settings(connection_only=True)),'http://127.0.0.1:8087/test-panel/')
+            for value in ('','localhost','0.0.0.0:8087','0.0.0.0\nPANEL_HOST=127.0.0.1'):
+                env.read_text.return_value=base+'PANEL_HOST='+value
+                with self.assertRaises(ValueError): s.settings()
+            env.read_text.return_value=base.replace('192.0.2.7','0.0.0.0')
+            with self.assertRaisesRegex(ValueError,'SERVER_IP'): s.settings()
+
     def test_custom_panel_password(self):
         with patch.object(s,'ROOT') as root:
             env=root/'.env'
@@ -246,6 +264,35 @@ class Http(unittest.TestCase):
         return r,data
     def tearDown(self):
         self.server.shutdown();self.server.server_close();self.thread.join();self.app.store.db.close()
+    def test_direct_and_tunnel(self):
+        self.headers['Host']='192.0.2.1:'+str(self.port)
+        self.assertEqual(self.req('/')[0].status,403)
+        self.cfg['PANEL_HOST']='0.0.0.0'
+        # 测试只开放回环套接字，同时核对真正传给 HTTPServer 的监听参数。
+        def local_only(address,handler):
+            self.assertEqual(address,('0.0.0.0',0))
+            return original(('127.0.0.1',0),handler)
+        original=panel.ThreadingHTTPServer
+        with patch.object(panel,'ThreadingHTTPServer',side_effect=local_only):
+            direct=panel.server(self.app,0)
+        with direct:
+            thread=threading.Thread(target=direct.serve_forever,daemon=True)
+            thread.start()
+            try:
+                self.port=direct.server_port
+                public='192.0.2.1:'+str(self.port)
+                tunnel='127.0.0.1:'+str(self.port)
+                login={'password':self.cfg['PANEL_PASSWORD']}
+                for host in (public,tunnel):
+                    self.headers.update(Host=host,Origin='http://'+host)
+                    self.assertEqual(self.req('/')[0].status,200)
+                    self.assertEqual(self.req('/api/login',login)[0].status,200)
+                for host,origin in ((public,tunnel),('other.example','other.example'),(tunnel,public)):
+                    self.headers.update(Host=host,Origin='http://'+origin)
+                    self.assertEqual(self.req('/api/login',login)[0].status,403)
+            finally:
+                direct.shutdown();thread.join()
+
     def test_head_prefix(self):
         base='/'+self.cfg['PANEL_PREFIX']
         for path,code in [('/',404),('/wrong/',404),(base,301),(base+'/',200)]:

@@ -32,13 +32,18 @@ def settings(*,connection_only=False):
         if not line.strip() or line.lstrip().startswith('#'):
             continue
         key, value = line.split('=', 1)
-        if key in data or key not in ('SERVER_IP', 'PANEL_PORT', 'PANEL_PASSWORD', 'PANEL_PREFIX'):
+        if key in data or key not in ('SERVER_IP', 'PANEL_HOST', 'PANEL_PORT', 'PANEL_PASSWORD', 'PANEL_PREFIX'):
             raise ValueError('未知或重复的配置项')
         data[key] = value.strip()
     data['PANEL_PREFIX'] = clean_prefix(data.get('PANEL_PREFIX',''))
     if not data.get('SERVER_IP') or not data.get('PANEL_PORT'):
         raise ValueError('请补全 .env 的 SERVER_IP 和 PANEL_PORT')
-    ipaddress.IPv4Address(data['SERVER_IP'])
+    if ipaddress.IPv4Address(data['SERVER_IP']).is_unspecified:
+        raise ValueError('SERVER_IP 请填写服务器实际 IPv4 地址，0.0.0.0 只用于 PANEL_HOST')
+    try:
+        data['PANEL_HOST'] = str(ipaddress.IPv4Address(data.get('PANEL_HOST','127.0.0.1')))
+    except ipaddress.AddressValueError:
+        raise ValueError('PANEL_HOST 必须是 IPv4 监听地址') from None
     if not 1024 <= int(data['PANEL_PORT']) <= 65535:
         raise ValueError('PANEL_PORT 必须在 1024 到 65535 之间')
     if connection_only:

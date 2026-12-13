@@ -1,4 +1,4 @@
-"""只监听回环地址。浏览器经 SSH 转发访问，操作只接受预定义命令。"""
+"""按 PANEL_HOST 监听。浏览器可直连或经 SSH 转发访问，操作只接受预定义命令。"""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie
 from urllib.parse import parse_qs
@@ -127,10 +127,12 @@ class Handler(BaseHTTPRequestHandler):
         if not path.startswith(app.base):
             return self.reject_request(404,b'')
         route=path[len(app.base)-1:]
-        host='127.0.0.1:'+str(self.server.server_port)
+        host=self.headers.get('Host')
         post=self.command=='POST'
-        if self.headers.get('Host')!=host or (post and (self.headers.get('Origin')!='http://'+host or self.headers.get('Content-Type')!='application/json')):
-            return self.reject_request(403,{'error':'请使用指定的本地地址'})
+        if len(self.headers.get_all('Host',[]))!=1 or host not in self.server.allowed_hosts:
+            return self.reject_request(403,{'error':'请使用配置的面板地址'})
+        if post and (self.headers.get_all('Origin')!=['http://'+host] or self.headers.get('Content-Type')!='application/json'):
+            return self.reject_request(403,{'error':'请求来源或格式不正确'})
         if not post and route in ASSETS:
             name,mime=ASSETS[route]
             return self.reply(200,(svc.ROOT / 'static' / name).read_bytes(),mime)
@@ -206,7 +208,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def server(app, port):
-    http=ThreadingHTTPServer(('127.0.0.1',port),Handler)
+    host=app.config.get('PANEL_HOST','127.0.0.1') if app is not None else '127.0.0.1'
+    http=ThreadingHTTPServer((host,port),Handler)
+    # 云主机公网地址可能经 NAT 映射，监听所有网卡时仅接受配置的公网地址和 SSH 回环入口。
+    addresses={'127.0.0.1',app.config['SERVER_IP']} if host=='0.0.0.0' else {host}
+    http.allowed_hosts={f'{address}:{http.server_port}' for address in addresses}
     http.app=app
     return http
 
@@ -244,7 +250,10 @@ def serve(config,stop):
                 worker=threading.Thread(target=task,args=(store,stop))
                 worker.start()
                 workers.append(worker)
-            print(f'面板已启动，监听 127.0.0.1:{http.server_port}。按 Ctrl+C 退出面板。',flush=True)
+            address=http.server_address[0]
+            if not ipaddress.IPv4Address(address).is_loopback:
+                print('注意：管理面板使用明文 HTTP，请限制管理端口的访问来源。',flush=True)
+            print(f'面板已启动，监听 {address}:{http.server_port}。按 Ctrl+C 退出面板。',flush=True)
             while not stop.is_set():
                 http.handle_request()
     finally:
