@@ -29,3 +29,35 @@
 #limitError:empty{display:none}
 #limitCommit{width:100%;margin-top:8px;padding:10px}
 @media(max-width:770px){.detail-head{padding:12px 14px}#ipdata{padding:0 14px 16px}.detail-head h2{font-size:15px}#ips .ip-tools{gap:7px}#ips td:last-child{padding:8px 4px 8px 8px}.ip-limit{padding:6px 8px}}
+
+/* 日志筛选和分页 */
+#filters{padding:16px;background:#f6f9f8;border:1px solid var(--line);border-radius:12px}
+.quick,.presets,.filter-actions,.pager,.pages,.pager form{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.quick{justify-content:space-between;gap:12px}
+#find{max-width:none;flex:1;min-width:205px}
+#filters button,.pager button{padding:6px 12px;font-size:13px}
+.fields{display:grid;grid-template-columns:1.45fr 1.45fr 1.16fr 1.2fr .72fr .73fr;gap:10px;margin:14px 0}
+.fields label,#filters small,#find,.pager input{margin:0}
+.fields label{min-width:0}
+.fields input,.fields select,#find,.pager select,.pager input{font-family:inherit;font-size:14px;color:#172d2a;border:1px solid #d7e2df;border-radius:8px;background:white;min-width:0;padding:6px 9px}
+.fields input,.fields select,#find{height:38px;width:100%;display:block}
+.fields input,.fields select{margin-top:4px}
+.filter-actions{justify-content:flex-end}
+#filters #filterError{margin-right:auto;color:#b23632}
+.pager{margin-top:16px;gap:10px;font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums}
+.pager select,.pager input,.pager button{height:33px;font-size:13px}
+.pager input{width:68px}
+.pager .count{margin-right:auto}
+.pages{gap:4px;justify-content:center}
+.pages button{padding:5px 9px;min-width:32px}
+.pages button[aria-current]{background:var(--green);border-color:var(--green);color:white}
+.pages span{padding:0 2px}
+#visits .scroll{max-height:60vh;overscroll-behavior:contain}
+#visits th{position:sticky;top:0;z-index:1}
+#audit .scroll{max-height:360px}
+#audit th{position:sticky;top:0;background:#f5f8f7}
+#audit td,#audit th{padding:9px 12px}
+#audit td:nth-child(3){white-space:normal;min-width:110px;overflow-wrap:anywhere}
+@media(max-width:1140px){.fields{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:840px){.fields{grid-template-columns:repeat(2,minmax(0,1fr))}.pages{order:1;width:100%}.pager{gap:8px}.pager form{gap:4px}.pager button,.pager select{padding:5px 6px}.pager input{width:58px}.pages button{min-width:28px}.pages span{padding:0}}
+@media(max-width:560px){#filters{padding:12px}.fields label:nth-child(-n+2){grid-column:1/-1}.quick{display:grid;grid-template-columns:minmax(0,1fr)}.presets{gap:4px;justify-content:space-between}#filters .presets button{font-size:12px;padding:6px 7px;flex:1}.pager{gap:6px;font-size:12px}.pager select,.pager button,.pager input{font-size:12px}.pager .count{flex-grow:1}.pager input{width:54px}.pages{gap:3px}#audit td,#audit th{padding:9px 7px}}

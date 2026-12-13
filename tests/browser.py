@@ -87,6 +87,51 @@ def check_polling(page,app):
     print('Edge PASS · silent polling, detail failure, 5 action dialogs, busy lock, automatic recovery')
 
 
+def check_pagination(page,app):
+    db=app.store
+    for i in range(27):db.audit('操作 '+str(i),'已完成')
+    now=int(time.time())
+    for i in range(644):db.add_visit(now-120,('192.0.2.17',43210,'tcp',f'item{i}.example.net',443))
+    page.click('[data-tab=manage]')
+    expect(page.locator('#audit tbody tr')).to_have_count(5)
+    expect(page.locator('#auditPager .count')).to_have_text('共 27 条 · 1 / 6 页')
+    page.click('#auditPager [data-page="6"]')
+    expect(page.locator('#audit tbody tr')).to_have_count(2)
+    expect(page.locator('#audit')).to_contain_text('操作 0')
+    db.audit('插入新记录','开始')
+    with page.expect_response('**/api/audit'):page.evaluate('refresh()')
+    expect(page.locator('#auditPager .count')).to_have_text('共 27 条 · 6 / 6 页')
+    page.click('#auditPager [data-page="1"]')
+    expect(page.locator('#audit')).to_contain_text('插入新记录')
+    page.select_option('#auditPager select','10')
+    expect(page.locator('#audit tbody tr')).to_have_count(10)
+    page.click('[data-tab=history]')
+    page.fill('#find','item')
+    page.fill('[name=ip]','192.0.2.17');page.fill('[name=host]','EXAMPLE.NET')
+    page.select_option('[name=proto]','tcp');page.fill('[name=port]','443')
+    page.click('[data-period=hour]')
+    count=page.locator('#historyPager .count')
+    expect(count).to_have_text('共 644 条 · 1 / 13 页')
+    page.fill('#historyPager input','8');page.click('#historyPager form button')
+    expect(count).to_have_text('共 644 条 · 8 / 13 页')
+    db.add_visit(now,('192.0.2.17',43210,'tcp','item-new.example.net',443))
+    page.fill('#historyPager input','4')
+    with page.expect_response('**/api/search'):page.evaluate('refresh()')
+    expect(count).to_have_text('共 644 条 · 8 / 13 页')
+    assert page.input_value('#historyPager input')=='4'
+    assert page.input_value('[name=host]')=='EXAMPLE.NET'
+    expect(page.locator('#visits tbody tr').first).to_contain_text('item293.example.net')
+    page.select_option('#historyPager select','200')
+    expect(count).to_have_text('共 645 条 · 1 / 4 页')
+    page.click('#historyPager [data-page="4"]')
+    expect(page.locator('#visits tbody tr')).to_have_count(45)
+    page.fill('[name=port]','80');page.click('#filters .primary')
+    expect(count).to_have_text('共 0 条 · 1 / 1 页')
+    page.click('#filters [type=reset]')
+    expect(count).to_have_text('共 648 条 · 1 / 4 页')
+    print('Edge PASS · 27 audit rows, 644 filtered visits, page 8 stable on insert, reset and 200/page')
+
+
 def main():
     pw=secrets.token_urlsafe(28)
     prefix=secrets.token_hex(16)
@@ -140,6 +185,7 @@ def main():
         page.route('**/api/search',lambda r:r.abort(),times=1)
         page.evaluate('renderHistory()')
         assert page.is_hidden('#toast') and rows.count()==3
+        check_pagination(page,app)
         page.click('[data-tab=manage]');assert page.is_disabled('[data-action=uninstall]')
         assert page.is_disabled('#stopVpn') and page.is_disabled('#restartVpn')
         for active,paused,text in [(True,False,'暂停 VPN'),(False,True,'继续 VPN'),(False,False,'启动 VPN')]:

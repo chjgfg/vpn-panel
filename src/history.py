@@ -1,5 +1,5 @@
 """SQLite 日志检索和自愿导入。只读已选的 HTTP(S) URL，不接触浏览器配置目录。"""
-from datetime import date, datetime, time as midnight, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit, parse_qsl
 import ipaddress
 import re
@@ -20,42 +20,86 @@ def migrate(db):
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS unique_url ON visits(account,ts,url) WHERE url<>''")
 
 
-def boundary(day, end=False):
-    value = date.fromisoformat(day) + timedelta(days=int(end))
-    if not 1970 <= value.year <= 2200:
+def boundary(value, end=False):
+    # 结束值包含所选的整天、整分钟或整秒，SQL 使用半开区间。
+    if not isinstance(value,str) or not re.fullmatch(r'\d{4}-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d)?)?',value):
+        raise ValueError('请输入有效的北京时间')
+    try:
+        dt = datetime.fromisoformat(value).replace(tzinfo=ZONE)
+    except ValueError:
+        raise ValueError('日期或时间无效') from None
+    if not 1970 <= dt.year <= 2200:
         raise ValueError('日期无效')
-    return int(datetime.combine(value,midnight(),tzinfo=ZONE).timestamp())
+    return int(dt.timestamp()) + ({10:86400,16:60,19:1}[len(value)] if end else 0)
+
+
+def paginate(store, filters, *, audit=False, conditions=(), params=()):
+    page = filters.get('page',1)
+    size = filters.get('size',5 if audit else PAGE)
+    anchor = filters.get('anchor')
+    if type(page) is not int or not 1<=page<=10000000:
+        raise ValueError('页码无效')
+    if type(size) is not int or size not in ((5,10,20) if audit else (20,50,100,200)):
+        raise ValueError('每页条数无效')
+    if anchor is not None and (type(anchor) is not int or not 0<=anchor<2**63):
+        raise ValueError('分页位置无效')
+    if audit:
+        table,columns,order = 'audit','ts,action,result','rowid DESC'
+    else:
+        table,columns,order = 'visits','ts,account,ip,proto,host,target,url','ts DESC,rowid DESC'
+    with store.lock:
+        # 翻页时沿用首次查询的最大行号，后续新增记录不会把原有行挤到下一页。
+        if anchor is None:
+            anchor=store.db.execute(f'SELECT coalesce(max(rowid),0) FROM {table}').fetchone()[0]
+        clause=f' FROM {table} WHERE '+' AND '.join([*conditions,'rowid<=?'])
+        args=[*params,anchor]
+        total=store.db.execute('SELECT count(*)'+clause,args).fetchone()[0]
+        page=min(page,max(1,(total+size-1)//size))
+        rows=store.db.execute('SELECT '+columns+clause+f' ORDER BY {order} LIMIT ? OFFSET ?',
+                              args+[size,(page-1)*size]).fetchall()
+    return dict(total=total,page=page,size=size,rows=rows,anchor=anchor)
 
 
 def search(store, filters, now=None):
     now = int(time.time() if now is None else now)
-    term = filters.get('q','').lower().strip()
-    user = filters.get('user','')
-    start, end = filters.get('start',''), filters.get('end','')
-    kind = filters.get('kind','')
-    page = int(filters.get('page',1))
-    if len(term)>512 or len(user)>64 or page<1 or page>10000000 or kind not in ('','browser','proxy'):
+    def text(key,limit):
+        value=filters.get(key,'')
+        if not isinstance(value,str) or len(value)>limit:
+            raise ValueError('筛选条件无效')
+        return value.strip()
+    term,user,kind = text('q',512).lower(),text('user',64),text('kind',10)
+    source,host,proto = text('ip',45),text('host',253).lower(),text('proto',5).lower()
+    start,end = text('start',19),text('end',19)
+    port=filters.get('port','')
+    if kind not in ('','browser','proxy') or proto not in ('','tcp','udp','http','https'):
         raise ValueError('筛选条件无效')
-    if start and end and start > end:
-        raise ValueError('开始日期晚于结束日期')
-    where = ['ts>=?']
-    args = [now-DAYS*86400]
-    for field, value in [('ts>=?',boundary(start) if start else None),('ts<?',boundary(end,True) if end else None),('account=?',('' if user=='~' else user) if user else None)]:
+    if source:
+        try:
+            source=str(ipaddress.ip_address(source))
+        except ValueError:
+            raise ValueError('请填写完整的来源 IP，部分匹配请用关键词') from None
+    if port!='':
+        if not re.fullmatch('[0-9]{1,5}',str(port)) or not 1<=int(port)<=65535:
+            raise ValueError('端口范围为 1 至 65535')
+        port=int(port)
+    lower=boundary(start) if start else None
+    upper=boundary(end,True) if end else None
+    if lower is not None and upper is not None and lower>=upper:
+        raise ValueError('开始时间不能晚于结束时间')
+    where=['ts>=?']
+    args=[max(now-DAYS*86400,lower if lower is not None else 0)]
+    for field,value in [('ts<?',upper),('account=?',('' if user=='~' else user) if user else None),
+                        ('ip=?',source or None),('instr(lower(host),?)',host or None),
+                        ('proto=?',proto or None),('target=?',port or None)]:
         if value is not None:
             where.append(field)
             args.append(value)
     if term:
-        where.append('(instr(ip,?) OR instr(lower(host),?) OR instr(lower(url),?))')
+        where.append('(instr(lower(ip),?) OR instr(lower(host),?) OR instr(lower(url),?))')
         args.extend([term]*3)
     if kind:
         where.append("url!=''" if kind=='browser' else "url=''")
-    clause=' FROM visits WHERE '+' AND '.join(where)
-    with store.lock:
-        total=store.db.execute('SELECT count(*)'+clause,args).fetchone()[0]
-        page=min(page, max(1,(total+PAGE-1)//PAGE))
-        rows=store.db.execute('SELECT ts,account,ip,proto,host,target,url'+clause+
-                              ' ORDER BY ts DESC,rowid DESC LIMIT ? OFFSET ?',args+[PAGE,(page-1)*PAGE]).fetchall()
-    return dict(total=total,page=page,size=PAGE,rows=rows,days=DAYS)
+    return dict(paginate(store,filters,conditions=where,params=args),days=DAYS)
 
 
 def import_rows(store,account,records,now=None):

@@ -171,8 +171,13 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     app.action_lock.release()
                 return self.reply(200,{'policy':policy})
-            if route=='/api/search':
-                return self.reply(200,history.search(app.store,body))
+            if route in ('/api/search','/api/audit'):
+                try:
+                    result = (history.paginate(app.store,body,audit=True) if route=='/api/audit'
+                              else history.search(app.store,body))
+                except ValueError as exc:
+                    return self.reply(400,{'error':str(exc)})
+                return self.reply(200,result)
             if route=='/api/import':
                 if app.preview or not app.password(body.get('password')) or body.get('consent') is not True:
                     return self.reply(403,{'error':'请确认用户授权和面板密码'})

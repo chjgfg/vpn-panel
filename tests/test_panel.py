@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import patch, Mock
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import deploy
-from src import monitor as m, panel, service as s, accounts, iplimits
+from src import monitor as m, panel, service as s, accounts, iplimits, history
 from windows import launcher
 
 
@@ -246,6 +246,68 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs['cwd'],s.ROOT)
 
 
+class Pagination(unittest.TestCase):
+    def setUp(self):
+        self.store=m.Store(':memory:')
+        self.addCleanup(self.store.db.close)
+        self.t=history.boundary('2026-12-12T23:59')
+        self.ip='192.0.2.8'
+
+    def test_time_and_filters(self):
+        self.assertEqual(history.boundary('2026-12-12',True),self.t+60)
+        self.assertEqual(history.boundary('2026-12-12T23:59:03',True),self.t+4)
+        self.assertEqual(m.day(self.t+60),'2026-12-13')
+        for sec in (-1,0,59,60):
+            self.store.add_visit(self.t+sec,(self.ip,8888,'tcp','docs.example.org',443),'alpha')
+        for ip,proto,host,target in [('192.0.2.81','tcp','docs.example.org',443),(self.ip,'udp','docs.example.org',443),
+                (self.ip,'tcp','docs.invalid',443),(self.ip,'tcp','docs.example.org',80)]:
+            self.store.add_visit(self.t+5,(ip,8888,proto,host,target),'alpha')
+        filters=dict(ip=self.ip,proto='TCP',port='443',host='EXAMPLE',q='DOCS',start='2026-12-12T23:59',
+                     end='2026-12-12T23:59',user='alpha',kind='proxy')
+        def find(**changes):return history.search(self.store,dict(filters,**changes),self.t+120)
+        self.assertEqual([r[0] for r in find()['rows']],[self.t+59,self.t])
+        for key in ['ip','proto','port','host','start','end']:
+            self.assertEqual(find(**{key:''})['total'],3,key)
+        self.assertEqual(find(q='not-found')['total'],0)
+        self.assertEqual(find(host="' OR 1=1")['total'],0)
+        self.assertEqual(find(end='2026-12-12')['total'],2)
+        self.assertEqual(find(user='~')['total'],0)
+        self.assertEqual(find(kind='browser')['total'],0)
+        self.assertEqual(history.search(self.store,{},self.t+8*86400)['total'],0)
+
+    def test_stable_paging(self):
+        for i in range(644):
+            self.store.add_visit(self.t,(self.ip,123,'tcp',str(i)+'.example.org',443))
+        def query(**params):return history.search(self.store,params,self.t)
+        first=query()
+        self.assertEqual((first['total'],len(first['rows'])),(644,50))
+        self.store.add_visit(self.t,(self.ip,123,'tcp','new.example.org',443))
+        self.assertEqual(query(page=2)['rows'][0],first['rows'][-1])
+        second=query(page=2,anchor=first['anchor'])
+        self.assertEqual(second['rows'][0][4],'593.example.org')
+        self.assertEqual(second['total'],644)
+        last=query(page=999,size=200,anchor=first['anchor'])
+        self.assertEqual((last['page'],len(last['rows'])),(4,44))
+        self.assertEqual(query(q='missing',page=2)['page'],1)
+
+    def test_audit(self):
+        for n in range(27):self.store.audit('动作 '+str(n),'成功')
+        self.assertNotIn('audit',self.store.snapshot())
+        first=history.paginate(self.store,{},audit=True)
+        self.assertEqual((first['total'],len(first['rows'])),(27,5))
+        self.store.audit('新操作','开始')
+        last=history.paginate(self.store,dict(page=6,anchor=first['anchor']),audit=True)
+        self.assertEqual([r[1] for r in last['rows']],['动作 1','动作 0'])
+        self.assertEqual(history.paginate(self.store,dict(size=10),audit=True)['total'],28)
+
+    def test_invalid(self):
+        for fields in [dict(page=0),dict(page=True),dict(anchor=-1),dict(size=10000),dict(port='0'),
+                       dict(port='65536'),dict(proto='ftp'),dict(ip='192.'),dict(start='2026-12-12T23:59',end='2026-12-12T23:58'),
+                       dict(start='2026-02-29'),dict(end='2026-12-13T00:00Z')]:
+            with self.assertRaises(ValueError):history.search(self.store,fields,self.t)
+        with self.assertRaises(ValueError):history.paginate(self.store,dict(size=200),audit=True)
+
+
 class SourceLimits(unittest.TestCase):
     def setUp(self):
         self.store=m.Store(':memory:')
@@ -389,7 +451,7 @@ class Http(unittest.TestCase):
             r,data=self.req(path,raw=True)
             self.assertEqual((r.status,data),(404,b''),path)
             self.assertIsNone(r.getheader('Location'))
-        for path in ('/api/login','/api/search','/api/action','/api/client','/api/import','/api/logout'):
+        for path in ('/api/login','/api/search','/api/audit','/api/action','/api/client','/api/import','/api/logout'):
             r,_=self.req(path,{'password':self.cfg['PANEL_PASSWORD']},raw=True)
             self.assertEqual(r.status,404)
         self.assertFalse(self.app.sessions)
@@ -409,7 +471,11 @@ class Http(unittest.TestCase):
         self.assertEqual(self.req('/api/status')[0].status,200)
         self.assertNotIn(self.cfg['PANEL_PASSWORD'].encode(),self.req('/api/status')[1])
         self.assertEqual(self.req('/api/action',{'action':'pause'})[0].status,403)
+        self.assertEqual(self.req('/api/audit',{})[0].status,403)
         self.headers['X-CSRF']=json.loads(b)['csrf']
+        self.assertEqual(json.loads(self.req('/api/audit',{})[1])['size'],5)
+        self.assertEqual(self.req('/api/audit',{'size':500})[0].status,400)
+        self.assertEqual(self.req('/api/search',{'port':'70000'})[0].status,400)
         self.assertEqual(self.req('/api/ip-limit',{})[0].status,403)
         self.assertEqual(self.req('/api/client',{})[0].status,403)
         with patch.object(s,'client_file',return_value=b'example') as export:

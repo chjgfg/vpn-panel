@@ -104,30 +104,86 @@ $('limitForm').onsubmit=async e=>{
  }catch(err){if(limitTarget===ip)$('limitError').textContent=err.message}
  finally{$('limitCommit').disabled=false}
 };
-let historySeq=0, historyTimer, historyPage=1, historyPending=false;
-async function renderHistory(manual=false){
- if(!csrf || tab!=='history' || historyPending)return;
- const seq=++historySeq, q=$('find').value.trim();
- historyPending=true;
- try{
-  const result=await api('search',{q,page:historyPage});
-  if(seq!==historySeq||!state||tab!=='history')return;
-  historyPage=result.page;
-  const pages=Math.max(1,Math.ceil(result.total/result.size));
-  $('pageCount').textContent=`共 ${result.total} 条 · ${historyPage} / ${pages} 页`;
-  $('prevPage').disabled=historyPage<=1;$('nextPage').disabled=historyPage>=pages;
-  const rows=result.rows.map(([ts,user,ip,proto,host,port,url])=>[clock(ts),ip?ipLink(ip):'—',esc(proto.toUpperCase()),esc(host),port]);
-  display(table(['时间','来源 IP','协议','目标域名或 IP','端口'],rows,q?'没有匹配的访问记录':state.info.logging?'等待新的访问记录':'尚未开启访问记录，之前的访问无法补录'),'visits');
- }catch(e){if(manual&&seq===historySeq&&state)toast(e.message)}
- finally{if(seq===historySeq)historyPending=false}
+function records(id,section,endpoint,sizes,draw){
+ const root=$(id+'Pager');
+ root.innerHTML='<span class="count"></span><select aria-label="每页条数">'+sizes.map(n=>'<option value="'+n+'">'+n+' 条 / 页</option>').join('')+'</select><div class="pages"></div><form><input type="number" min="1" required aria-label="跳转页码" placeholder="页码"><button>跳转</button></form>';
+ const count=root.querySelector('.count'),selector=root.querySelector('select'),buttons=root.querySelector('.pages'),jump=root.querySelector('input');
+ let current=1,anchor,sequence=0,pending=false,filters={},delay;
+ function paint(result){
+  const {page,total,size}=result,pages=Math.max(1,Math.ceil(total/size));
+  count.textContent='共 '+total+' 条 · '+page+' / '+pages+' 页';
+  jump.max=pages;
+  jump.form.hidden=buttons.hidden=pages===1;
+  const button=(n,text,disabled=false)=>'<button data-page="'+n+'"'+(disabled?' disabled':'')+(n===page?' aria-current="page"':'')+'>'+text+'</button>';
+  let html=button(page-1,'上一页',page===1),previous=0;
+  for(const n of new Set([1,page-1,page,page+1,pages])){
+   if(n<1||n>pages)continue;
+   if(n>previous+1)html+='<span>…</span>';
+   html+=button(n,n);previous=n;
+  }
+  html+=button(page+1,'下一页',page===pages);
+  if(buttons._html!==html){buttons.innerHTML=html;buttons._html=html}
+ }
+ async function load(manual=false,page=current){
+  if(!csrf||tab!==section||(!manual&&pending))return;
+  clearTimeout(delay);
+  const seq=++sequence;
+  pending=true;
+  try{
+   const result=await api(endpoint,{...filters,page,size:Number(selector.value),anchor:page>1?anchor:undefined});
+   if(seq!==sequence||!state||tab!==section)return;
+   current=result.page;anchor=result.anchor;
+   const scroller=root.nextElementSibling.querySelector('.scroll');
+   const offset=manual?0:scroller?.scrollTop||0;
+   paint(result);draw(result.rows,filters);
+   const updated=root.nextElementSibling.querySelector('.scroll');
+   if(updated)updated.scrollTop=offset;
+   if(manual)jump.value='';
+  }catch(e){
+   if(seq===sequence&&state&&tab===section&&(manual||!count.textContent)){
+    if(section==='history')$('filterError').textContent=e.message;
+    else if(manual)toast(e.message);
+    else count.textContent='暂时无法读取操作记录';
+   }
+  }finally{if(seq===sequence)pending=false}
+ }
+ function query(values,wait=0){
+  ++sequence;clearTimeout(delay);pending=true;
+  filters=values;current=1;anchor=undefined;
+  delay=setTimeout(()=>{pending=false;load(true,1)},wait);
+ }
+ buttons.onclick=e=>{const b=e.target.closest('button');if(b)load(true,Number(b.dataset.page))};
+ selector.onchange=()=>query(filters);
+ jump.form.onsubmit=e=>{e.preventDefault();load(true,Number(jump.value))};
+ return {load,query};
 }
-function queryPage(page,delay=0){
- ++historySeq;historyPage=page;historyPending=true;clearTimeout(historyTimer);
- historyTimer=setTimeout(()=>{historyPending=false;renderHistory(true)},delay);
+const audits=records('audit','manage','audit',[5,10,20],rows=>{
+ display(table(['时间','操作','结果'],rows.map(([t,a,r])=>[clock(t),esc(a),esc(r)]),'暂无服务操作'),'audit');
+});
+const visits=records('history','history','search',[50,20,100,200],(data,filters)=>{
+ $('filterError').textContent='';
+ const rows=data.map(([ts,user,ip,proto,host,port])=>[clock(ts),ip?ipLink(ip):'—',esc(proto.toUpperCase()),esc(host),port]);
+ const empty=Object.values(filters).some(Boolean)?'没有匹配的访问记录':state.info.logging?'等待新的访问记录':'尚未开启访问记录，之前的访问无法补录';
+ display(table(['时间','来源 IP','协议','目标域名或 IP','端口'],rows,empty),'visits');
+});
+const renderHistory=visits.load;
+$('search').oninput=renderIPs;
+const form=$('filters');
+function searchVisits(wait=0){
+ if(!form.checkValidity())return;
+ visits.query(Object.fromEntries(new FormData(form)),wait);
 }
-$('search').oninput=renderIPs;$('find').oninput=()=>queryPage(1,250);
-$('prevPage').onclick=()=>queryPage(Math.max(1,historyPage-1));
-$('nextPage').onclick=()=>queryPage(historyPage+1);
+form.onsubmit=e=>{e.preventDefault();searchVisits()};
+form.oninput=()=>searchVisits(350);
+form.onreset=()=>{ $('filterError').textContent='';visits.query({}) };
+for(const b of all('[data-period]'))b.onclick=()=>{
+ const period=b.dataset.period,now=Date.now()+28800000;
+ const stamp=ms=>new Date(ms).toISOString().slice(0,16);
+ const date=stamp(now-(period==='yesterday'?86400000:0)).slice(0,10);
+ form.elements.start.value=period==='week'?'':period==='hour'?stamp(now-3600000):date+'T00:00';
+ form.elements.end.value=period==='week'?'':period==='yesterday'?date+'T23:59':stamp(now);
+ searchVisits();
+};
 function render(){const s=state,i=s.info,locked=!!(s.busy||s.preview||!s.last);
  $('server').textContent=`${s.server}  /  TCP 443`;
  let msg=[s.preview?'演示数据 · 所有服务操作已锁定':'',s.busy?`正在执行「${s.busy}」…`:''].filter(Boolean).join('　');$('notice').textContent=msg;$('notice').hidden=!msg;
@@ -146,7 +202,7 @@ function render(){const s=state,i=s.info,locked=!!(s.busy||s.preview||!s.last);
  for(const b of all('.logging')){b.textContent=i.logging?'关闭记录':'开启记录';b.disabled=locked||!i.present;b.onclick=()=>confirmAction(i.logging?'log-off':'log-on')}
  $('download').disabled=locked||!i.present;$('download').onclick=()=>confirmAction('download');
  for(const b of all('[data-action]')){b.disabled=locked||(b.dataset.action==='install'?i.present:!i.present||!(i.paused||i.stopped)||i.active||i.state!=='inactive');b.onclick=()=>confirmAction(b.dataset.action)}
- display(table(['时间','操作','结果'],s.audit.map(([t,a,r])=>[clock(t),esc(a),esc(r)]),'暂无服务操作'),'audit');
+ if(tab==='manage')audits.load();
 }
 async function detail(ip){const d=await api('ip?ip='+encodeURIComponent(ip));if(ip!==selected)return;
  const last=d.days[0],first=d.days.at(-1);$('iptitle').textContent=ip;

@@ -138,8 +138,7 @@ class Store:
                 ips=rows('''SELECT ip,sum(up),sum(down),sum(n),min(first),max(last),
                       sum(CASE WHEN day=? THEN up+down ELSE 0 END),
                       sum(CASE WHEN day>=? THEN up+down ELSE 0 END) FROM daily GROUP BY ip ORDER BY max(last) DESC''',today,today[:7]+'-01'),
-                audit=rows('SELECT * FROM audit ORDER BY rowid DESC LIMIT 12'),
-)
+            )
 
 
 def collect(store,stop):
