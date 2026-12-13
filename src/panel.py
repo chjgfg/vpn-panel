@@ -107,18 +107,30 @@ class Handler(BaseHTTPRequestHandler):
         if self.command!='HEAD':
             self.wfile.write(data)
 
+    def reject_request(self,code,body):
+        self.reply(code,body)
+        # 提前拒绝 POST 后，读掉有界的剩余请求体，避免 Windows 在关闭连接时丢弃响应。
+        if self.command=='POST':
+            try:
+                size=int(self.headers.get('Content-Length','0'))
+                if 0 < size <= 1048576:
+                    self.connection.settimeout(0.5)
+                    self.rfile.read(size)
+            except (ValueError,OSError):
+                pass
+
     def handle_request(self):
         app = self.server.app
         path,_,query=self.path.partition('?')
         if self.command in ('GET','HEAD') and path==app.base[:-1]:
             return self.reply(301,b'',location=app.base)
         if not path.startswith(app.base):
-            return self.reply(404,b'')
+            return self.reject_request(404,b'')
         route=path[len(app.base)-1:]
         host='127.0.0.1:'+str(self.server.server_port)
         post=self.command=='POST'
         if self.headers.get('Host')!=host or (post and (self.headers.get('Origin')!='http://'+host or self.headers.get('Content-Type')!='application/json')):
-            return self.reply(403,{'error':'请使用指定的本地地址'})
+            return self.reject_request(403,{'error':'请使用指定的本地地址'})
         if not post and route in ASSETS:
             name,mime=ASSETS[route]
             return self.reply(200,(svc.ROOT / 'static' / name).read_bytes(),mime)
