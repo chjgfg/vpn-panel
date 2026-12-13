@@ -68,6 +68,8 @@ class App:
                     accounts.manage(key,data['user'],data.get('up',0),data.get('down',0))
                 elif key in ('log-on','log-off'):
                     svc.set_logging(key=='log-on')
+                elif key=='uninstall':
+                    self.store.policies.uninstall(self.config['SERVER_IP'],data.get('confirm',''))
                 else:
                     svc.execute_script(key,self.config['SERVER_IP'],data.get('confirm',''))
                 self.store.audit(label,'已完成')
@@ -157,6 +159,18 @@ class Handler(BaseHTTPRequestHandler):
         if post:
             if not hmac.compare_digest(self.headers.get('X-CSRF',''),csrf):
                 return self.reply(403,{'error':'请刷新后重试'})
+            if route=='/api/ip-limit':
+                if app.preview or not app.password(body.get('password')):
+                    return self.reply(403,{'error':'请重新确认面板密码'})
+                if not app.action_lock.acquire(False):
+                    return self.reply(409,{'error':'正在执行服务操作，请稍后再试'})
+                try:
+                    policy=app.store.policies.update(body,monitor.day(time.time())[:7])
+                except (ValueError,RuntimeError) as exc:
+                    return self.reply(400,{'error':str(exc)})
+                finally:
+                    app.action_lock.release()
+                return self.reply(200,{'policy':policy})
             if route=='/api/search':
                 return self.reply(200,history.search(app.store,body))
             if route=='/api/import':

@@ -40,9 +40,70 @@ function plot(){
 }
 for(const [id,n] of [['real',0],['week',7],['monthView',30]])$(id).onclick=()=>{range=n;all('.switch button').forEach(x=>x.classList.toggle('selected',x.id===id));plot()};
 window.addEventListener('resize',plot);
-function renderIPs(){const q=$('search').value.trim().toLowerCase();let live=new Map();for(const r of state.live)live.set(r.ip,(live.get(r.ip)||0)+1);
- const list=state.ips.filter(r=>r[0].includes(q)).sort((a,b)=>(live.get(b[0])||0)-(live.get(a[0])||0));$('ipcount').textContent='· '+list.length;
- display(table(['来源 IP','状态','在线连接','今日流量','累计上传','累计下载','最后出现',''],list.map(([ip,u,d,n,f,t,today])=>[ipLink(ip),badge(live.has(ip)?'在线':'离线',live.has(ip)),live.get(ip)||0,size(today),size(u),size(d),clock(t),`<button class="ip" data-ip="${esc(ip)}">详情 ›</button>`]),q?'没有匹配的 IP':'等待客户端连接，采样后将在这里显示来源 IP'),'ips')}
+function limitLabel(rule){
+ if(!rule)return '限制';
+ if(rule.blocked)return '已禁用';
+ if(rule.quota && rule.used>=rule.quota*1024**3)return '已达额';
+ return rule.up||rule.down?'已限速':'已设额度';
+}
+function renderIPs(){
+ const q=$('search').value.trim().toLowerCase(),live=new Map();
+ for(const r of state.live)live.set(r.ip,(live.get(r.ip)||0)+1);
+ const source=[...state.ips],known=new Set(source.map(r=>r[0]));
+ for(const ip of Object.keys(state.limits))if(!known.has(ip))source.push([ip,0,0,0,0,0,0,0]);
+ const list=source.filter(r=>r[0].includes(q)).sort((a,b)=>(live.get(b[0])||0)-(live.get(a[0])||0));
+ $('ipcount').textContent='· '+list.length;
+ $('limitsError').hidden=!state.limitsError;$('limitsError').textContent=state.limitsError;
+ const rows=list.map(([ip,u,d,n,f,t,today])=>{
+  const rule=state.limits[ip],label=limitLabel(rule);
+  const tools='<div class="ip-tools"><button class="ip" data-ip="'+esc(ip)+'">详情</button><button class="ip-limit '+(['已禁用','已达额'].includes(label)?'blocked':'')+'" data-limit="'+esc(ip)+'">'+label+'</button></div>';
+  return [ipLink(ip),badge(live.has(ip)?'在线':'离线',live.has(ip)),live.get(ip)||0,size(today),size(u),size(d),clock(t),tools];
+ });
+ display(table(['来源 IP','状态','在线连接','今日流量','累计上传','累计下载','最后出现','操作'],rows,q?'没有匹配的 IP':'等待客户端连接，采样后将在这里显示来源 IP'),'ips');
+}
+let limitTarget='',limitMode='set';
+function setMode(mode){
+ limitMode=mode;
+ for(const b of all('[data-mode]'))b.setAttribute('aria-pressed',String(b.dataset.mode===mode));
+ $('limitFields').hidden=mode!=='set';
+ for(const input of all('#limitFields input'))input.disabled=mode!=='set';
+ $('limitCommit').textContent={set:'保存限制',block:'确认禁用 VPN',clear:'确认解除全部限制'}[mode];
+ $('limitCommit').classList.toggle('danger',mode==='block');
+ $('limitHint').textContent={set:'',block:'立即拦截该 IP 的 VPN 流量，直到手动解除。保留已保存的速率和额度。',clear:'取消禁用、限速和月额度。历史流量记录不变。'}[mode];
+ $('limitError').textContent='';
+}
+function editLimit(ip){
+ limitTarget=ip;
+ const rule=state.limits[ip],row=state.ips.find(r=>r[0]===ip);
+ $('limitIP').textContent=ip;
+ $('monthUsed').textContent='本月已用 '+size(row?.[7]||0);
+ for(const [id,key] of [['rateUp','up'],['rateDown','down'],['quota','quota']])$(id).value=rule?.[key]||0;
+ setMode(rule?.blocked?'block':'set');
+ $('limitCommit').disabled=!!(state.preview||state.busy||!state.info.present);
+ if($('limitCommit').disabled)$('limitError').textContent=state.preview?'演示模式，仅供查看':'请确认 VPN 已安装且没有其他操作正在执行。';
+ $('limitDialog').showModal();
+}
+$('ips').onclick=e=>{const ip=e.target.closest('[data-limit]')?.dataset.limit;if(ip)editLimit(ip)};
+$('detailLimit').onclick=()=>editLimit(selected);
+for(const b of all('[data-mode]'))b.onclick=()=>setMode(b.dataset.mode);
+$('limitCancel').onclick=()=>$('limitDialog').close();
+$('limitDialog').onclose=()=>{$('limitForm').reset();limitTarget=''};
+$('limitForm').onsubmit=async e=>{
+ e.preventDefault();
+ const ip=limitTarget,rule=state.limits[ip];
+ const field=(id,key)=>limitMode==='set'?Number($(id).value):limitMode==='block'?(rule?.[key]||0):0;
+ const data={ip,up:field('rateUp','up'),down:field('rateDown','down'),quota:field('quota','quota'),blocked:limitMode==='block',password:$('limitPassword').value};
+ if(limitMode==='set'&&!data.up&&!data.down&&!data.quota){$('limitError').textContent='请填写至少一项限制，或选择「解除全部」。';return}
+ $('limitCommit').disabled=true;
+ try{
+  const {policy}=await api('ip-limit',data);
+  if(!state)return;
+  if(policy)state.limits[ip]=policy;else delete state.limits[ip];
+  if(limitTarget===ip)$('limitDialog').close();
+  renderIPs();toast(policy?'已更新 '+ip+' 的限制':'已解除 '+ip+' 的限制');await refresh();
+ }catch(err){if(limitTarget===ip)$('limitError').textContent=err.message}
+ finally{$('limitCommit').disabled=false}
+};
 let historySeq=0, historyTimer, historyPage=1, historyPending=false;
 async function renderHistory(manual=false){
  if(!csrf || tab!=='history' || historyPending)return;
@@ -90,7 +151,7 @@ function render(){const s=state,i=s.info,locked=!!(s.busy||s.preview||!s.last);
 async function detail(ip){const d=await api('ip?ip='+encodeURIComponent(ip));if(ip!==selected)return;
  const last=d.days[0],first=d.days.at(-1);$('iptitle').textContent=ip;
  display(`<p>首次观测 ${clock(first?.[4])}　·　最近观测 ${clock(last?.[5])}　·　观测连接 ${d.days.reduce((n,x)=>n+x[3],0)} 次</p><h3>当前连接</h3>`+table(['来源端口','往返延迟','连接上传','连接下载','上传速率','下载速率'],d.live.map(x=>[x.port,x.rtt?x.rtt+' ms':'—',size(x.up),size(x.down),size(x.tx)+'/s',size(x.rx)+'/s']),'目前没有活跃连接')+'<h3>每日流量</h3>'+table(['日期','上传','下载','合计','观测连接'],d.days.map(([t,u,v,n])=>[t,size(u),size(v),size(u+v),n]))+'<h3>常用目标 · 按记录次数</h3>'+table(['域名或 IP','次数','最近访问'],d.hosts.map(([h,n,t])=>[esc(h),n,clock(t)]))+'<h3>最近访问 · 最多 200 条</h3>'+table(['时间','来源端口','协议','目标地址','端口'],d.visits.map(([ts,p,proto,h,t])=>[clock(ts),p,esc(proto),esc(h),t])),'ipdata');
- if(!$('detail').open)$('detail').showModal();
+ if(!$('detail').open){$('detail').showModal();$('ipdata').scrollTop=0}
 }
 document.addEventListener('click',e=>{const ip=e.target.closest('[data-ip]')?.dataset.ip;if(ip){selected=ip;detail(ip).catch(e=>{if(selected===ip){selected='';toast(e.message)}})}});
 $('closeDetail').onclick=()=>$('detail').close();$('detail').onclose=()=>{selected=''};
@@ -100,7 +161,7 @@ const actions={
  start:['启动 VPN','使用现有配置启动 VPN，保留当前面板及 SSH 连接。'],
  stop:['停止 VPN','断开所有 VPN 客户端，保留密钥及管理面板。重启服务器后仍保持停止，点击启动即可恢复。'],
  restart:['重启 VPN','所有 VPN 客户端将短暂断开。管理面板保持运行。'],
- download:['下载 clash.yaml','将核对当前服务的地址、用户标识和兼容选项。文件含有连接凭据，请妥善保管。'],pause:['暂停 VPN','所有客户端将断开，配置和密钥会保留。面板重启后仍保持暂停，点击继续即可恢复。'],resume:['继续 VPN','恢复原有服务和密钥，客户端可以重新连接。'],install:['安装 VPN','将在服务器上执行 scripts/install.sh，下载并校验 Xray，生成一套新的客户端配置。'],uninstall:['卸载 VPN','将执行 scripts/uninstall.sh，删除以下服务链接和运行目录，包括密钥。旧客户端配置将失效。面板、统计库、历史备份和项目脚本会保留。'], 'log-on':['开启访问记录','会备份服务配置并短暂重启运行中的 VPN。来源 IP、目标域名或 IP、端口和时间会进入系统日志和面板，仅在获得使用者同意后开启。'], 'log-off':['关闭访问记录','会备份配置并短暂重启运行中的 VPN。面板已有记录按保留期到期，系统日志按服务器策略保留。']};
+ download:['下载 clash.yaml','将核对当前服务的地址、用户标识和兼容选项。文件含有连接凭据，请妥善保管。'],pause:['暂停 VPN','所有客户端将断开，配置和密钥会保留。面板重启后仍保持暂停，点击继续即可恢复。'],resume:['继续 VPN','恢复原有服务和密钥，客户端可以重新连接。'],install:['安装 VPN','将在服务器上执行 scripts/install.sh，下载并校验 Xray，生成一套新的客户端配置。'],uninstall:['卸载 VPN','将执行 scripts/uninstall.sh，删除以下服务链接和运行目录，包括密钥。旧客户端配置将失效，同时清除来源 IP 限制。面板、统计库、历史备份和项目脚本会保留。'], 'log-on':['开启访问记录','会备份服务配置并短暂重启运行中的 VPN。来源 IP、目标域名或 IP、端口和时间会进入系统日志和面板，仅在获得使用者同意后开启。'], 'log-off':['关闭访问记录','会备份配置并短暂重启运行中的 VPN。面板已有记录按保留期到期，系统日志按服务器策略保留。']};
 function confirmAction(a){choice=a;const del=a==='uninstall',auth=!['start','stop','restart','pause','resume'].includes(a);$('actionTitle').textContent=actions[a][0];$('explain').textContent=actions[a][1];$('files').hidden=!del;$('files').textContent='/root/my-vpn/\n  INSTALL.json   config.json   clash.yaml\n  xray   my-vpn.service\n/etc/systemd/system/my-vpn.service\n/etc/systemd/system/multi-user.target.wants/my-vpn.service';$('confirmLabel').hidden=!del;$('phrase').required=del;$('recheck').hidden=!auth;$('again').required=auth;$('actionError').textContent='';$('commit').classList.toggle('danger',del);$('commit').textContent='确认'+actions[a][0];$('confirm').showModal()}
 $('cancel').onclick=()=>$('confirm').close();$('confirm').onclose=()=>$('actionForm').reset();
 $('actionForm').onsubmit=async e=>{e.preventDefault();$('commit').disabled=true;try{

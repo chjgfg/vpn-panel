@@ -31,6 +31,21 @@ def check_polling(page,app):
     app.preview=False
     app.store.info.update(active=True,paused=False,stopped=False)
     page.evaluate('refresh()')
+    page.click('[data-tab=overview]')
+    first=page.locator('#ips [data-limit]').first
+    with patch.object(panel.svc,'installed',return_value=True),patch('src.iplimits.apply') as apply:
+        for mode,label in [('set','已限速'),('block','已禁用'),('clear','限制')]:
+            first.click()
+            page.click('[data-mode='+mode+']')
+            if mode=='set':
+                page.fill('#rateUp','2');page.fill('#rateDown','8');page.fill('#quota','100')
+            page.fill('#limitPassword',app.config['PANEL_PASSWORD'])
+            page.click('#limitCommit')
+            expect(first).to_have_text(label)
+        assert apply.call_count==3
+        apply.assert_called_with(())
+    page.click('[data-tab=manage]')
+    page.evaluate("document.getElementById('toast').hidden=true")
     controls=['#switchVpn','#restartVpn','#stopVpn','#download','#manage .logging']
     def ready():
         assert page.is_hidden('#notice') and page.is_hidden('#toast')
@@ -107,7 +122,16 @@ def main():
             page.screenshot(path=sys.argv[1], full_page=True)
         page.click('#week');page.click('#monthView');page.click('#real')
         page.locator('#ips .ip').first.click();page.wait_for_selector('#ipdata table');assert 'docs.example.org' in page.inner_text('#ipdata')
-        page.click('#closeDetail');page.click('[data-tab=history]');page.fill('#find','example.org')
+        for width,height in [(1340,730),(390,650)]:
+            page.set_viewport_size({'width':width,'height':height})
+            before=page.locator('#closeDetail').bounding_box()
+            assert page.locator('#ipdata').evaluate('e=>{e.scrollTop=e.scrollHeight;return e.scrollTop>0}')
+            assert page.locator('#closeDetail').bounding_box()==before
+            page.click('#closeDetail')
+            if width>400:page.locator('#ips .ip').first.click();page.wait_for_selector('#detail[open]')
+        page.set_viewport_size({'width':1340,'height':1080})
+        print('Edge PASS · fixed header at desktop and mobile scroll bottom')
+        page.click('[data-tab=history]');page.fill('#find','example.org')
         rows=page.locator('#visits tbody tr')
         expect(rows).to_have_count(3)
         page.fill('#find','198.51.100.86');expect(rows).to_have_count(1)

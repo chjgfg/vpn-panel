@@ -192,7 +192,7 @@ def set_logging(enable):
         raise
 
 
-def execute_script(action, ip, answer):
+def execute_script(action, ip, answer, *, before_uninstall=None):
     script = verify_script(action)
     if action == 'install':
         if installed():
@@ -208,6 +208,8 @@ def execute_script(action, ip, answer):
             raise ValueError('请先暂停并核对卸载确认文字')
         from src import accounts
         had_limits=accounts.QOS_CAP.exists()
+        if before_uninstall:
+            before_uninstall()
         # 原卸载器读取 /dev/tty，保留它自己的清单和二次检查。
         result = subprocess.run(['/usr/bin/script', '-qec', '/bin/bash ./scripts/uninstall.sh', '/dev/null'],
                                 cwd=ROOT, input=(answer+'\n').encode(), capture_output=True, timeout=150)

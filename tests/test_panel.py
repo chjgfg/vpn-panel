@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import patch, Mock
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import deploy
-from src import monitor as m, panel, service as s, accounts
+from src import monitor as m, panel, service as s, accounts, iplimits
 from windows import launcher
 
 
@@ -246,6 +246,85 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs['cwd'],s.ROOT)
 
 
+class SourceLimits(unittest.TestCase):
+    def setUp(self):
+        self.store=m.Store(':memory:')
+        self.addCleanup(self.store.db.close)
+        self.policy=self.store.policies
+        self.ip='192.0.2.5'
+        self.store.db.execute('INSERT INTO daily VALUES(?,?,?,?,?,?,?)',('2026-12-01',self.ip,10,0,1,1,1))
+        self.store.db.commit()  # 模拟此前已完成的采样事务
+        self.data=dict(ip=self.ip,up=2,down=8,quota=1,blocked=False)
+
+    def test_rules_scope(self):
+        text=iplimits.ruleset([(self.ip,2,8,False),('2001:db8::1',0,0,True)],True)
+        self.assertIn('ip saddr 192.0.2.5 tcp dport 443 ct direction original limit rate over 250000 bytes/second',text)
+        self.assertIn('ip daddr 192.0.2.5 tcp sport 443 ct direction reply limit rate over 1000000 bytes/second',text)
+        self.assertIn('ip6 saddr 2001:db8::1 tcp dport 443 ct direction original counter drop',text)
+        self.assertEqual(text.count('counter drop'),4)
+        self.assertEqual(iplimits.ruleset([],True),'delete table inet vp_source_qos\n')
+        self.assertEqual(iplimits.ruleset([],False),'')
+        for line in text.splitlines():
+            if 'drop' in line:self.assertIn('port 443 ct direction',line)
+
+    @patch.object(s,'installed',return_value=True)
+    @patch.object(iplimits,'apply')
+    def test_enforce_reset_and_undo(self,apply,_):
+        self.policy.update(self.data,'2026-12')
+        apply.assert_called_once_with(((self.ip,2,8,False),))
+        self.policy.sync('2026-12',True)
+        self.assertEqual(apply.call_count,1)
+        self.store.db.execute('UPDATE daily SET down=?',(iplimits.GIB-10,))
+        self.policy.sync('2026-12',True)
+        apply.assert_called_with(((self.ip,2,8,True),))
+        self.policy.sync('2027-01',True)
+        apply.assert_called_with(((self.ip,2,8,False),))
+        self.policy.update(dict(self.data,blocked=True),'2027-01')
+        restored=iplimits.Policies(self.store)
+        restored.sync('2027-02',True)
+        apply.assert_called_with(((self.ip,2,8,True),))
+        restored.update(dict(self.data,up=0,down=0,quota=0),'2027-02')
+        apply.assert_called_with(())
+        self.assertEqual(restored.read('2027-02'),{})
+
+    @patch.object(s,'installed',return_value=True)
+    @patch.object(iplimits,'apply')
+    def test_invalid_and_failed_updates(self,apply,_):
+        for bad in [dict(ip='0.0.0.0/0'),dict(ip='127.0.0.1'),dict(ip='192.0.2.6'),dict(up=True),dict(quota=-1),dict(down=10001)]:
+            with self.assertRaises(ValueError):self.policy.update(dict(self.data,**bad),'2026-12')
+        apply.assert_not_called()
+        apply.side_effect=RuntimeError('nft unavailable')
+        with self.assertRaises(RuntimeError):self.policy.update(self.data,'2026-12')
+        self.assertFalse(self.policy.read('2026-12'))
+
+    @patch.object(s,'installed',return_value=True)
+    @patch.object(iplimits,'apply')
+    def test_audit_rollback_and_uninstall(self,apply,_):
+        with patch.object(self.store,'append_audit',side_effect=sqlite3.OperationalError):
+            with self.assertRaises(sqlite3.OperationalError):self.policy.update(self.data,'2026-12')
+        self.assertFalse(self.policy.read('2026-12'))
+        apply.assert_called_with(())
+        self.policy.update(self.data,'2026-12')
+        with patch.object(s,'execute_script',side_effect=ValueError):
+            with self.assertRaises(ValueError):self.policy.uninstall('192.0.2.1','')
+        self.assertIn(self.ip,self.policy.read('2026-12'))
+        apply.assert_called_with(((self.ip,2,8,False),))
+        with patch.object(s,'execute_script',side_effect=lambda *args,before_uninstall:before_uninstall()):
+            self.policy.uninstall('192.0.2.1','DELETE /root/my-vpn')
+        apply.assert_called_with(())
+        self.assertFalse(self.policy.read('2026-12'))
+
+    def test_nft_ownership_and_check(self):
+        with patch.object(s,'run',side_effect=['{"nftables":[{"table":{"name":"vp_source_qos","family":"inet"}}]}','{"nftables":[]}']),patch.object(subprocess,'run') as run:
+            with self.assertRaises(RuntimeError):iplimits.apply(())
+            run.assert_not_called()
+        with patch.object(s,'run',return_value='{"nftables":[]}'),patch.object(subprocess,'run') as run:
+            run.side_effect=subprocess.CalledProcessError(1,'nft')
+            with self.assertRaises(RuntimeError):iplimits.apply(((self.ip,1,0,False),))
+            self.assertEqual(run.call_count,1)
+            self.assertIn('-c',run.call_args.args[0])
+
+
 class Http(unittest.TestCase):
     def setUp(self):
         self.cfg={'PANEL_PREFIX':'test-panel01234567','PANEL_PASSWORD':'07.测#=!','SERVER_IP':'192.0.2.1'}
@@ -331,6 +410,7 @@ class Http(unittest.TestCase):
         self.assertNotIn(self.cfg['PANEL_PASSWORD'].encode(),self.req('/api/status')[1])
         self.assertEqual(self.req('/api/action',{'action':'pause'})[0].status,403)
         self.headers['X-CSRF']=json.loads(b)['csrf']
+        self.assertEqual(self.req('/api/ip-limit',{})[0].status,403)
         self.assertEqual(self.req('/api/client',{})[0].status,403)
         with patch.object(s,'client_file',return_value=b'example') as export:
             r,raw=self.req('/api/client',{'password':self.cfg['PANEL_PASSWORD']})

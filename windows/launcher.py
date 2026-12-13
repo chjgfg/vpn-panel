@@ -7,7 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src import service as svc
 
-FILES=['src/__init__.py','src/accounts.py','src/history.py','src/service.py','main.py','deploy.py','src/panel.py','src/monitor.py','scripts/install.sh','scripts/uninstall.sh',
+FILES=['src/__init__.py','src/accounts.py','src/history.py','src/iplimits.py','src/service.py','main.py','deploy.py','src/panel.py','src/monitor.py','scripts/install.sh','scripts/uninstall.sh',
        'static/style.css','static/favicon.svg','static/app.js','static/index.html','.env','.env.example','README.md','.gitignore','.gitattributes',
        'windows/launcher.py','windows/Open-Panel.cmd','windows/Open-SSH.cmd','tests/test_panel.py','tests/browser.py']
 SSH=['ssh','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','UpdateHostKeys=no',

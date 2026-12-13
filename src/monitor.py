@@ -2,7 +2,7 @@
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 import ipaddress, json, re, sqlite3, subprocess, threading, time
-from src import service as svc, accounts, history
+from src import service as svc, accounts, history, iplimits
 
 ZONE = timezone(timedelta(hours=8))
 
@@ -68,6 +68,7 @@ class Store:
         CREATE TABLE IF NOT EXISTS audit(ts INTEGER, action TEXT, result TEXT);
         ''')
         history.migrate(self.db)
+        self.policies = iplimits.Policies(self)
         self.prev = None
         self.live = []
         self.rates = deque(maxlen=90)
@@ -113,7 +114,11 @@ class Store:
 
     def audit(self, action, result):
         with self.lock,self.db:
-            self.db.execute('INSERT INTO audit VALUES(?,?,?)',(int(time.time()),action,result))
+            self.append_audit(action,result)
+
+    def append_audit(self, action, result):
+        # 调用者已持有 lock 和事务，避免嵌套 SQLite 上下文提前提交策略。
+        self.db.execute('INSERT INTO audit VALUES(?,?,?)',(int(time.time()),action,result))
 
     def snapshot(self, ip='', now=None):
         now = int(now or time.time())
@@ -127,10 +132,12 @@ class Store:
                     hosts=rows('SELECT host,count(*),max(ts) FROM visits WHERE ip=? GROUP BY host ORDER BY count(*) DESC LIMIT 50',ip),
                     visits=rows('SELECT ts,port,proto,host,target FROM visits WHERE ip=? ORDER BY rowid DESC LIMIT 200',ip))
             return dict(info=self.info,last=self.last,error=self.error,journal=self.journal_error,busy=self.busy,
+                limits=self.policies.read(today[:7]),limitsError=self.policies.problem,
                 live=self.live,rates=list(self.rates),today=today,
                 days=rows('SELECT day,sum(up),sum(down) FROM daily GROUP BY day ORDER BY day DESC'),
                 ips=rows('''SELECT ip,sum(up),sum(down),sum(n),min(first),max(last),
-                      sum(CASE WHEN day=? THEN up+down ELSE 0 END) FROM daily GROUP BY ip ORDER BY max(last) DESC''',today),
+                      sum(CASE WHEN day=? THEN up+down ELSE 0 END),
+                      sum(CASE WHEN day>=? THEN up+down ELSE 0 END) FROM daily GROUP BY ip ORDER BY max(last) DESC''',today,today[:7]+'-01'),
                 audit=rows('SELECT * FROM audit ORDER BY rowid DESC LIMIT 12'),
 )
 
@@ -149,6 +156,7 @@ def collect(store,stop):
             info = dict(users=people,stopped=svc.STOP.exists(),present=present,active=active,state=s.get('ActiveState','absent'),paused=svc.PAUSE.exists(),
                         logging=present and svc.logging_on(),memory=s.get('MemoryCurrent','0'),since=s.get('ActiveEnterTimestamp',''))
             store.sample(int(time.time()),current,info)
+            store.policies.sync(store.last_day[:7],present)
         except Exception as exc:
             store.error='采样失败，显示上次数据 · '+type(exc).__name__
             store.prev=None
