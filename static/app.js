@@ -1,0 +1,85 @@
+'use strict';
+const $=id=>document.getElementById(id), all=sel=>[...document.querySelectorAll(sel)];
+let state,csrf='',range=0,choice='',selected='',busy=false,tab='overview',timer;
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const clock=(ts,date=true)=>{if(!ts)return '—';const s=new Date((ts+28800)*1000).toISOString();return (date?s.slice(5,10)+' ':'')+s.slice(11,19)};
+function size(n){let u=0;while(n>=1024&&u<5){n/=1024;u++}return `${n.toFixed(u===0||n>=100?0:n>=10?1:2)} ${['B','KB','MB','GB','TB','PB'][u]}`}
+const metric=n=>size(n).replace(' ',' <span>')+'</span>';
+const badge=(label,on)=>`<span class="badge ${on?'':'off'}">${esc(label)}</span>`;
+const ipLink=ip=>`<button class="ip" data-ip="${esc(ip)}">${esc(ip)}</button>`;
+function table(head,rows,empty='暂无记录'){
+ if(!rows.length)return `<div class="empty">${esc(empty)}</div>`;
+ return `<div class="scroll"><table><thead><tr>${head.map(x=>`<th>${esc(x)}</th>`).join('')}</tr></thead><tbody>${rows.map(r=>'<tr>'+r.map(v=>`<td>${v}</td>`).join('')+'</tr>').join('')}</tbody></table></div>`;
+}
+function display(html,id){const node=$(id);if(node._html!==html){let x=node.firstElementChild?.scrollLeft||0;node.innerHTML=html;node._html=html;if(node.firstElementChild)node.firstElementChild.scrollLeft=x}}
+function toast(msg){clearTimeout(timer);$('toast').textContent=msg;$('toast').hidden=false;timer=setTimeout(()=>$('toast').hidden=true,4200)}
+function signedOut(){csrf='';state=null;selected='';$('login').hidden=false;$('main').hidden=true;all('dialog[open]').forEach(d=>d.close())}
+async function api(path,body){
+ const res=await fetch('/api/'+path,{method:body?'POST':'GET',headers:body?{'Content-Type':'application/json','X-CSRF':csrf}:{},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(8000)});
+ if(res.status===401)signedOut();const data=await res.json();if(!res.ok)throw Error(data.error||'请求失败');return data;
+}
+$('loginForm').onsubmit=async e=>{e.preventDefault();$('loginError').textContent='';try{csrf=(await api('login',{password:$('pass').value})).csrf;await refresh()}catch(e){$('loginError').textContent=e.message}finally{$('pass').value=''}};
+$('logout').onclick=async()=>{try{await api('logout',{})}finally{location.reload()}};
+all('[data-tab]').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;$('title').textContent=b.textContent;all('[data-tab]').forEach(t=>{t.classList.toggle('selected',t===b);$(t.dataset.tab).hidden=t!==b});if(state)render()});
+function plot(){
+ if(!state||tab!=='overview')return;
+ const c=$('plot'),w=c.clientWidth,h=c.clientHeight;if(!w)return;
+ const ctx=c.getContext('2d'),dpr=window.devicePixelRatio||1;c.width=w*dpr;c.height=h*dpr;ctx.scale(dpr,dpr);
+ let points=state.rates,unit='/s';
+ if(range){unit='';const day=Date.parse(state.today);points=Array.from({length:range},(_,i)=>{let d=new Date(day-(range-1-i)*86400000).toISOString().slice(0,10);return state.days.find(x=>x[0]===d)||[d,0,0]})}
+ const value=j=>range?points.reduce((n,x)=>n+x[j],0):(points.at(-1)?.[j]||0);
+ $('legend').innerHTML=`<span class="down">↓ 下载　${size(value(2))}${unit}</span><span class="up">↑ 上传　${size(value(1))}${unit}</span>`;
+ const left=67,bottom=h-26,right=w-9,top=10,max=Math.max(1024,...points.flatMap(p=>p.slice(1)))*1.1;
+ const X=i=>left+(right-left)*i/Math.max(1,points.length-1),Y=n=>bottom-(bottom-top)*n/max;
+ ctx.font='11px Segoe UI, sans-serif';ctx.fillStyle='#667d77';ctx.strokeStyle='#e6eeea';
+ for(let i=0;i<=4;i++){let n=i*max/4,y=Y(n);ctx.fillText(size(n)+unit,0,y+4);ctx.beginPath();ctx.moveTo(left,y);ctx.lineTo(right,y);ctx.stroke()}
+ if(!points.length)return;
+ const ticks=Math.min(w<470?3:6,points.length);
+ for(let i=0;i<ticks;i++){let k=Math.round(i*(points.length-1)/Math.max(1,ticks-1));ctx.textAlign=i===0?'left':i===ticks-1?'right':'center';ctx.fillText(range?points[k][0].slice(5):clock(points[k][0],false),X(k),h-4)}
+ for(const [j,col] of [[2,'#09866b'],[1,'#506fca']]){ctx.beginPath();points.forEach((p,i)=>ctx.lineTo(X(i),Y(p[j])));ctx.lineWidth=2;ctx.strokeStyle=col;ctx.stroke();let g=ctx.createLinearGradient(0,top,0,bottom);g.addColorStop(0,col+'33');g.addColorStop(1,col+'04');ctx.lineTo(X(points.length-1),bottom);ctx.lineTo(left,bottom);ctx.fillStyle=g;ctx.fill()}
+}
+for(const [id,n] of [['real',0],['week',7],['monthView',30]])$(id).onclick=()=>{range=n;all('.switch button').forEach(x=>x.classList.toggle('selected',x.id===id));plot()};
+window.addEventListener('resize',plot);
+function renderIPs(){const q=$('search').value.trim().toLowerCase();let live=new Map();for(const r of state.live)live.set(r.ip,(live.get(r.ip)||0)+1);
+ const list=state.ips.filter(r=>r[0].includes(q)).sort((a,b)=>(live.get(b[0])||0)-(live.get(a[0])||0));$('ipcount').textContent='· '+list.length;
+ display(table(['来源 IP','状态','在线连接','今日流量','累计上传','累计下载','最后出现',''],list.map(([ip,u,d,n,f,t,today])=>[ipLink(ip),badge(live.has(ip)?'在线':'离线',live.has(ip)),live.get(ip)||0,size(today),size(u),size(d),clock(t),`<button class="ip" data-ip="${esc(ip)}">详情 ›</button>`]),q?'没有匹配的 IP':'等待客户端连接，采样后将在这里显示来源 IP'),'ips')}
+function renderHistory(){const q=$('find').value.trim().toLowerCase();display(table(['时间','来源 IP','协议','目标域名或 IP','端口'],state.visits.filter(x=>(x[1]+x[3]).includes(q)).map(([ts,ip,p,h,t])=>[clock(ts),ipLink(ip),esc(p.toUpperCase()),esc(h),t]),state.info.logging?'等待新的访问记录':'尚未开启访问记录，之前的访问无法补录'),'visits')}
+$('search').oninput=renderIPs;$('find').oninput=renderHistory;
+function render(){const s=state,i=s.info,locked=!!(s.busy||s.error||s.preview);
+ $('server').textContent=`${s.server}  /  TCP 443`;
+ let msg=[s.preview?'演示数据 · 所有服务操作已锁定':'',s.error,s.journal,s.busy?`正在执行「${s.busy}」…`:''].filter(Boolean).join('　');$('notice').textContent=msg;$('notice').hidden=!msg;
+ $('status').innerHTML=badge(s.error?'状态未知':i.active?'运行中':!i.present?'未安装':i.paused?'已暂停':i.state==='failed'?'运行失败':'已停止',i.active&&!s.error);
+ for(const b of [$('toggle'),$('switchVpn')]){b.textContent=i.active?'暂停 VPN':'继续 VPN';b.disabled=locked||!i.present;b.onclick=()=>confirmAction(i.active?'pause':'resume')}
+ const sum=p=>s.days.reduce((n,[d,u,v])=>n+(d.startsWith(p)?u+v:0),0);
+ $('today').innerHTML=metric(sum(s.today));$('month').innerHTML=metric(sum(s.today.slice(0,7)));$('online').textContent=new Set(s.live.map(r=>r.ip)).size;$('connections').textContent=s.live.length;$('total').textContent=`已记录 ${s.ips.length} 个来源 IP`;
+ $('sync').textContent=`最近采样 ${clock(s.last)} · 北京时间`;
+ if(tab==='overview'){renderIPs();plot()}
+ if(tab==='history')renderHistory();
+ $('lognote').textContent=i.logging?'已开启 · 仅保存采集期间可识别的目标地址':'已关闭 · 可查看保留期内的历史记录';
+ $('details').textContent=`my-vpn.service　·　内存 ${size(Number(i.memory)||0)}　·　上次启动 ${i.since||'—'}`;
+ for(const b of all('.logging')){b.textContent=i.logging?'关闭记录':'开启记录';b.disabled=locked||!i.present;b.onclick=()=>confirmAction(i.logging?'log-off':'log-on')}
+ $('download').disabled=locked||!i.present;$('download').onclick=()=>confirmAction('download');
+ for(const b of all('[data-action]')){b.disabled=locked||(b.dataset.action==='install'?i.present:!i.present||!i.paused||i.active||i.state!=='inactive');b.onclick=()=>confirmAction(b.dataset.action)}
+ display(table(['时间','操作','结果'],s.audit.map(([t,a,r])=>[clock(t),esc(a),esc(r)]),'暂无服务操作'),'audit');
+}
+async function detail(ip){const d=await api('ip?ip='+encodeURIComponent(ip));if(ip!==selected)return;
+ const last=d.days[0],first=d.days.at(-1);$('iptitle').textContent=ip;
+ display(`<p>首次观测 ${clock(first?.[4])}　·　最近观测 ${clock(last?.[5])}　·　观测连接 ${d.days.reduce((n,x)=>n+x[3],0)} 次</p><h3>当前连接</h3>`+table(['来源端口','往返延迟','连接上传','连接下载','上传速率','下载速率'],d.live.map(x=>[x.port,x.rtt?x.rtt+' ms':'—',size(x.up),size(x.down),size(x.tx)+'/s',size(x.rx)+'/s']),'目前没有活跃连接')+'<h3>每日流量</h3>'+table(['日期','上传','下载','合计','观测连接'],d.days.map(([t,u,v,n])=>[t,size(u),size(v),size(u+v),n]))+'<h3>常用目标 · 按记录次数</h3>'+table(['域名或 IP','次数','最近访问'],d.hosts.map(([h,n,t])=>[esc(h),n,clock(t)]))+'<h3>最近访问 · 最多 200 条</h3>'+table(['时间','来源端口','协议','目标地址','端口'],d.visits.map(([ts,p,proto,h,t])=>[clock(ts),p,esc(proto),esc(h),t])),'ipdata');
+ if(!$('detail').open)$('detail').showModal();
+}
+document.addEventListener('click',e=>{const ip=e.target.closest('[data-ip]')?.dataset.ip;if(ip){selected=ip;detail(ip).catch(e=>toast(e.message))}});
+$('closeDetail').onclick=()=>$('detail').close();$('detail').onclose=()=>{selected=''};
+const actions={download:['下载 clash.yaml','将核对当前服务的地址、用户标识和兼容选项。文件含有连接凭据，请妥善保管。'],pause:['暂停 VPN','所有客户端将断开，配置和密钥会保留。面板重启后仍保持暂停，点击继续即可恢复。'],resume:['继续 VPN','恢复原有服务和密钥，客户端可以重新连接。'],install:['安装 VPN','将在服务器上执行 scripts/install.sh，下载并校验 Xray，生成一套新的客户端配置。'],uninstall:['卸载 VPN','将执行 scripts/uninstall.sh，删除以下服务链接和运行目录，包括密钥。旧客户端配置将失效。面板、统计库、历史备份和项目脚本会保留。'], 'log-on':['开启访问记录','会备份服务配置并短暂重启运行中的 VPN。来源 IP、目标域名或 IP、端口和时间会进入系统日志和面板，仅在获得使用者同意后开启。'], 'log-off':['关闭访问记录','会备份配置并短暂重启运行中的 VPN。面板已有记录按保留期到期，系统日志按服务器策略保留。']};
+function confirmAction(a){choice=a;const del=a==='uninstall',auth=!['pause','resume'].includes(a);$('actionTitle').textContent=actions[a][0];$('explain').textContent=actions[a][1];$('files').hidden=!del;$('files').textContent='/root/my-vpn/\n  INSTALL.json   config.json   clash.yaml\n  xray   my-vpn.service\n/etc/systemd/system/my-vpn.service\n/etc/systemd/system/multi-user.target.wants/my-vpn.service';$('confirmLabel').hidden=!del;$('phrase').required=del;$('recheck').hidden=!auth;$('again').required=auth;$('actionError').textContent='';$('commit').classList.toggle('danger',del);$('commit').textContent='确认'+actions[a][0];$('confirm').showModal()}
+$('cancel').onclick=()=>$('confirm').close();$('confirm').onclose=()=>$('actionForm').reset();
+$('actionForm').onsubmit=async e=>{e.preventDefault();$('commit').disabled=true;try{
+ if(choice==='download'){
+  const res=await fetch('/api/client',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF':csrf},body:JSON.stringify({password:$('again').value})});
+  if(!res.ok)throw Error((await res.json()).error||'下载失败');
+  if(!res.headers.get('Content-Type')?.startsWith('application/yaml'))throw Error('文件格式不正确');
+  const link=document.createElement('a');link.href=URL.createObjectURL(await res.blob());link.download='clash.yaml';link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),30000);$('confirm').close();toast('配置已校验，正在下载');return;
+ }
+ let r=await api('action',{action:choice,password:$('again').value,confirm:$('phrase').value});$('confirm').close();toast(r.message);await refresh()}catch(e){$('actionError').textContent=e.message}finally{$('commit').disabled=false}};
+async function refresh(){if(busy)return;busy=true;try{state=await api('status');csrf=state.csrf;$('login').hidden=true;$('main').hidden=false;render();if(selected)await detail(selected)}catch(e){if(state){state.error='连接中断，显示上次数据。请检查 SSH 隧道。';render()}else{$('login').hidden=false;if(e.message!=='请登录')$('loginError').textContent=e.message}}finally{busy=false}}
+refresh();setInterval(()=>{if(csrf&&!document.hidden)refresh()},2500);
