@@ -135,8 +135,8 @@ class Store:
 )
 
 
-def collect(store):
-    while True:
+def collect(store,stop):
+    while not stop.is_set():
         try:
             present = svc.installed()
             s = svc.status() if present else {}
@@ -152,25 +152,42 @@ def collect(store):
         except Exception as exc:
             store.error='采样失败，显示上次数据 · '+type(exc).__name__
             store.prev=None
-        time.sleep(2)
+        stop.wait(2)
 
 
-def follow(store):
-    while True:
+def read_journal(store,proc):
+    for line in proc.stdout:
+        try:
+            entry=json.loads(line)
+            event=access(str(entry['MESSAGE']))
+            if event:
+                who=re.search(r' email: vp-([a-z][a-z0-9_-]{0,31})@account\.invalid\s*$',str(entry['MESSAGE']))
+                store.add_visit(int(entry['__REALTIME_TIMESTAMP'])//1000000,event,who[1] if who else 'default')
+        except (ValueError,KeyError,TypeError):
+            continue
+
+
+def follow(store,stop):
+    # journalctl 空闲时会一直阻塞读行。收到退出信号后主动结束本次创建的子进程。
+    while not stop.is_set():
         try:
             with subprocess.Popen(['journalctl','--no-pager','-n','0','-f','-u',svc.UNIT,'-o','json','--output-fields=MESSAGE,_PID'],
-                                  stdout=subprocess.PIPE, text=True,errors='replace') as proc:
+                                  stdout=subprocess.PIPE,text=True,errors='replace') as proc:
                 store.journal_error=''
-                for line in proc.stdout:
-                    try:
-                        entry=json.loads(line)
-                        event=access(str(entry['MESSAGE']))
-                        if event:
-                            who=re.search(r' email: vp-([a-z][a-z0-9_-]{0,31})@account\.invalid\s*$',str(entry['MESSAGE']))
-                            store.add_visit(int(entry['__REALTIME_TIMESTAMP'])//1000000,event,who[1] if who else 'default')
-                    except (ValueError,KeyError,TypeError):
-                        continue
-        except Exception:
+                reader=threading.Thread(target=read_journal,args=(store,proc))
+                reader.start()
+                try:
+                    while reader.is_alive() and not stop.wait(.25):
+                        pass
+                finally:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                    reader.join()
+        except OSError:
             pass
         store.journal_error='访问日志读取中断，正在重连'
-        time.sleep(5)
+        stop.wait(5)

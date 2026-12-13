@@ -115,6 +115,8 @@ def install():
     write('clash.yaml', json.dumps(client, indent=2))
     write(UNIT, f'''[Unit]
 Description=Private VLESS REALITY proxy
+ConditionPathExists=!/var/lib/vpn-panel/paused
+ConditionPathExists=!/var/lib/vpn-panel/stopped
 After=network-online.target
 Wants=network-online.target
 [Service]

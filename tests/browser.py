@@ -27,7 +27,8 @@ def example():
 
 def main():
     pw=secrets.token_urlsafe(28)
-    app=panel.App({'SERVER_IP':'192.0.2.10','PANEL_PASSWORD':pw},example(),preview=True)
+    prefix=secrets.token_hex(16)
+    app=panel.App({'PANEL_PREFIX':prefix,'SERVER_IP':'192.0.2.10','PANEL_PASSWORD':pw},example(),preview=True)
     server=panel.server(app,0)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     with sync_playwright() as p:
@@ -36,9 +37,15 @@ def main():
         errors=[]
         page.on('pageerror',lambda e:errors.append(str(e)))
         page.set_default_timeout(5000)
-        page.goto('http://127.0.0.1:'+str(server.server_port))
+        origin='http://127.0.0.1:'+str(server.server_port)
+        assert page.request.get(origin+'/').status==404
+        assert page.request.get(origin+'/wrong/app.js').status==404
+        assert page.goto(origin+'/'+prefix).status==200
+        assert page.url==origin+'/'+prefix+'/'
+        assert page.evaluate('document.styleSheets.length')>0
         page.fill('#pass',pw);page.click('#loginForm button');page.wait_for_selector('#ips .ip')
         assert page.inner_text('#online')=='2'
+        assert any(c['name']=='vp_sid' and c['path']=='/'+prefix+'/' for c in page.context.cookies())
         if len(sys.argv)==2:
             page.screenshot(path=sys.argv[1], full_page=True)
         page.click('#week');page.click('#monthView');page.click('#real')
@@ -59,7 +66,7 @@ def main():
         for t in ('manage','history','overview'):
             page.click('[data-tab='+t+']');assert page.evaluate('document.body.scrollWidth <= innerWidth'),t
         page.click('#logout');page.wait_for_selector('#loginForm');assert not errors,errors
-        print('Edge PASS · login, 3 charts, IP detail, history, preview lock, mobile 390px, logout')
+        print('Edge PASS · prefix gate, redirect, cookie scope, login, 3 charts, IP detail, history, preview lock, mobile 390px, logout')
         browser.close()
     server.shutdown();server.server_close()
 

@@ -15,7 +15,7 @@ function display(html,id){const node=$(id);if(node._html!==html){let x=node.firs
 function toast(msg){clearTimeout(timer);$('toast').textContent=msg;$('toast').hidden=false;timer=setTimeout(()=>$('toast').hidden=true,4200)}
 function signedOut(){csrf='';state=null;selected='';$('login').hidden=false;$('main').hidden=true;all('dialog[open]').forEach(d=>d.close())}
 async function api(path,body){
- const res=await fetch('/api/'+path,{method:body?'POST':'GET',headers:body?{'Content-Type':'application/json','X-CSRF':csrf}:{},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(8000)});
+ const res=await fetch('./api/'+path,{method:body?'POST':'GET',headers:body?{'Content-Type':'application/json','X-CSRF':csrf}:{},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(8000)});
  if(res.status===401)signedOut();const data=await res.json();if(!res.ok)throw Error(data.error||'请求失败');return data;
 }
 $('loginForm').onsubmit=async e=>{e.preventDefault();$('loginError').textContent='';try{csrf=(await api('login',{password:$('pass').value})).csrf;await refresh()}catch(e){$('loginError').textContent=e.message}finally{$('pass').value=''}};
@@ -105,7 +105,7 @@ function confirmAction(a){choice=a;const del=a==='uninstall',auth=!['start','sto
 $('cancel').onclick=()=>$('confirm').close();$('confirm').onclose=()=>$('actionForm').reset();
 $('actionForm').onsubmit=async e=>{e.preventDefault();$('commit').disabled=true;try{
  if(choice==='download'){
-  const res=await fetch('/api/client',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF':csrf},body:JSON.stringify({password:$('again').value})});
+  const res=await fetch('./api/client',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF':csrf},body:JSON.stringify({password:$('again').value})});
   if(!res.ok)throw Error((await res.json()).error||'下载失败');
   if(!res.headers.get('Content-Type')?.startsWith('application/yaml'))throw Error('文件格式不正确');
   const link=document.createElement('a');link.href=URL.createObjectURL(await res.blob());link.download='clash.yaml';link.click();

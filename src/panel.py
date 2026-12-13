@@ -1,8 +1,8 @@
 """只监听回环地址。浏览器经 SSH 转发访问，操作只接受预定义命令。"""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie
-from urllib.parse import urlsplit, parse_qs
-import hmac, ipaddress, json, os, secrets, threading, time, socket
+from urllib.parse import parse_qs
+import hmac, ipaddress, json, secrets, threading, time, signal
 from pathlib import Path
 import sys
 
@@ -18,6 +18,7 @@ ACTIONS = {'start':'启动 VPN', 'stop':'停止 VPN', 'restart':'重启 VPN', 'a
 class App:
     def __init__(self, config, store, preview=False):
         self.config,self.store,self.preview = config,store,preview
+        self.base = '/' + svc.clean_prefix(config['PANEL_PREFIX']) + '/'
         self.sessions = {}
         self.failed = []
         self.guard = threading.Lock()
@@ -87,7 +88,7 @@ class Handler(BaseHTTPRequestHandler):
         super().setup()
         self.connection.settimeout(8)
 
-    def reply(self,code,obj,mime='application/json',cookie=None):
+    def reply(self,code,obj,mime='application/json',cookie=None,location=None):
         data = obj if isinstance(obj,bytes) else json.dumps(obj,ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header('Content-Type',mime+'; charset=utf-8')
@@ -98,29 +99,37 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Security-Policy',"default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'")
         if mime=='application/yaml':
             self.send_header('Content-Disposition','attachment; filename="clash.yaml"')
+        if location is not None:
+            self.send_header('Location',location)
         if cookie:
-            self.send_header('Set-Cookie','vp_sid='+cookie+'; Path=/; HttpOnly; SameSite=Strict')
+            self.send_header('Set-Cookie','vp_sid='+cookie+'; Path='+self.server.app.base+'; HttpOnly; SameSite=Strict')
         self.end_headers()
-        self.wfile.write(data)
+        if self.command!='HEAD':
+            self.wfile.write(data)
 
     def handle_request(self):
         app = self.server.app
+        path,_,query=self.path.partition('?')
+        if self.command in ('GET','HEAD') and path==app.base[:-1]:
+            return self.reply(301,b'',location=app.base)
+        if not path.startswith(app.base):
+            return self.reply(404,b'')
+        route=path[len(app.base)-1:]
         host='127.0.0.1:'+str(self.server.server_port)
         post=self.command=='POST'
         if self.headers.get('Host')!=host or (post and (self.headers.get('Origin')!='http://'+host or self.headers.get('Content-Type')!='application/json')):
             return self.reply(403,{'error':'请使用指定的本地地址'})
-        url=urlsplit(self.path)
-        if not post and url.path in ASSETS:
-            name,mime=ASSETS[url.path]
+        if not post and route in ASSETS:
+            name,mime=ASSETS[route]
             return self.reply(200,(svc.ROOT / 'static' / name).read_bytes(),mime)
         if post:
             size=int(self.headers.get('Content-Length','0'))
-            if not 0 < size <= (1048576 if url.path=='/api/import' else 2048):
+            if not 0 < size <= (1048576 if route=='/api/import' else 2048):
                 return self.reply(400,{})
             body=json.loads(self.rfile.read(size))
             if not isinstance(body,dict):
                 return self.reply(400,{})
-            if url.path=='/api/login':
+            if route=='/api/login':
                 login=app.login(body.get('password'))
                 if not login:
                     return self.reply(401,{'error':'密码有误或尝试过多，请稍后再试'})
@@ -133,9 +142,9 @@ class Handler(BaseHTTPRequestHandler):
         if post:
             if not hmac.compare_digest(self.headers.get('X-CSRF',''),csrf):
                 return self.reply(403,{'error':'请刷新后重试'})
-            if url.path=='/api/search':
+            if route=='/api/search':
                 return self.reply(200,history.search(app.store,body))
-            if url.path=='/api/import':
+            if route=='/api/import':
                 if app.preview or not app.password(body.get('password')) or body.get('consent') is not True:
                     return self.reply(403,{'error':'请确认用户授权和面板密码'})
                 name=accounts.validate(body['user'])
@@ -147,7 +156,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(400,{'error':'请检查日期、网址或敏感参数，整批未写入'})
                 app.store.audit('导入浏览记录 · '+name,'新增 '+str(result['added'])+' 条')
                 return self.reply(200,result)
-            if url.path=='/api/client':
+            if route=='/api/client':
                 if app.preview or not app.password(body.get('password')):
                     return self.reply(403,{'error':'下载前请重新确认密码'})
                 if not app.action_lock.acquire(False):
@@ -160,16 +169,16 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     app.action_lock.release()
                 return self.reply(200,data,'application/yaml')
-            if url.path=='/api/logout':
+            if route=='/api/logout':
                 app.sessions.pop(sid,None)
                 return self.reply(200,{},cookie='expired; Max-Age=0')
-            if url.path=='/api/action':
+            if route=='/api/action':
                 code,message=app.operate(body.get('action',''),body)
                 return self.reply(code,{'error' if code>=400 else 'message':message})
-        elif url.path=='/api/status':
+        elif route=='/api/status':
             return self.reply(200,dict(app.store.snapshot(),csrf=csrf,preview=app.preview,server=app.config['SERVER_IP']))
-        elif url.path=='/api/ip':
-            ip=str(ipaddress.ip_address(parse_qs(url.query)['ip'][0]))
+        elif route=='/api/ip':
+            ip=str(ipaddress.ip_address(parse_qs(query)['ip'][0]))
             return self.reply(200,app.store.snapshot(ip))
         self.reply(404,{})
 
@@ -181,6 +190,7 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError,ConnectionResetError):
             pass
     do_POST=do_GET
+    do_HEAD=do_GET
 
 
 def server(app, port):
@@ -189,26 +199,51 @@ def server(app, port):
     return http
 
 
-def main():
-    os.umask(0o077)
-    if not os.environ.get('NOTIFY_SOCKET') or os.geteuid()!=0:
-        raise SystemExit('请通过 python3 -B deploy.py apply 注册并启动面板')
-    config=svc.settings()
-    if svc.DROP.read_text()!=svc.DROP_TEXT:
-        raise SystemExit('VPN 启动条件不一致，请重新部署')
-    store=monitor.Store(svc.STATE / 'traffic.sqlite')
-    http=server(App(config,store),int(config['PANEL_PORT']))
-    for task in (monitor.collect,monitor.follow):
-        threading.Thread(target=task,args=(store,),daemon=True).start()
-    if svc.installed():
-        people=accounts.describe(accounts.read_config())
-        if any(r['up'] or r['down'] for r in people) or accounts.QOS_CAP.exists():
-            accounts.apply_rules(people)
-    with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as notify:
-        address=os.environ['NOTIFY_SOCKET']
-        notify.connect('\0'+address[1:] if address.startswith('@') else address)
-        notify.sendall(b'READY=1')
-    http.serve_forever()
+def foreground(config):
+    stop=threading.Event()
+    def request_stop(*_):
+        stop.set()
+
+    signals=[signal.SIGINT,signal.SIGTERM]
+    if hasattr(signal,'SIGHUP'):
+        signals.append(signal.SIGHUP)
+    previous={sig:signal.signal(sig,request_stop) for sig in signals}
+    try:
+        serve(config,stop)
+    finally:
+        for sig,handler in previous.items():
+            signal.signal(sig,handler)
+
+
+def serve(config,stop):
+    store=monitor.Store(svc.STATE/'traffic.sqlite')
+    app=App(config,store)
+    workers=[]
+    try:
+        with server(app,int(config['PANEL_PORT'])) as http:
+            # 退出时先等待已接收的请求，再等待它们启动的操作，最后关闭数据库。
+            http.daemon_threads=False
+            http.timeout=0.3
+            if svc.installed():
+                people=accounts.describe(accounts.read_config())
+                if any(r['up'] or r['down'] for r in people) or accounts.QOS_CAP.exists():
+                    accounts.apply_rules(people)
+            for task in (monitor.collect,monitor.follow):
+                worker=threading.Thread(target=task,args=(store,stop))
+                worker.start()
+                workers.append(worker)
+            print(f'面板已启动，监听 127.0.0.1:{http.server_port}。按 Ctrl+C 退出面板。',flush=True)
+            while not stop.is_set():
+                http.handle_request()
+    finally:
+        stop.set()
+        for worker in workers:
+            worker.join()
+        with app.action_lock:
+            store.db.close()
+        print('面板已退出。',flush=True)
+
 
 if __name__=='__main__':
-    main()
+    import deploy
+    deploy.main(['run'])

@@ -1,7 +1,7 @@
 """回归测试使用内存数据库和替身，绝不对真实 VPN 调用安装、卸载或停止。"""
-import hashlib, http.client, json, os, subprocess, sys, threading, time, unittest
-from pathlib import Path, PurePosixPath
-from unittest.mock import patch, Mock, call
+import http.client, json, os, signal, sqlite3, subprocess, sys, threading, unittest
+from pathlib import Path
+from unittest.mock import patch, Mock
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import deploy
 from src import monitor as m, panel, service as s, accounts
@@ -52,28 +52,23 @@ class Lifecycle(unittest.TestCase):
         with patch.object(s,'installed',return_value=True),patch.object(s,'PAUSE') as marker,patch.object(s,'atomic',side_effect=lambda *a:state.update(paused=True)),patch.object(s,'status',side_effect=lambda:{'ActiveState':'active' if state['active'] else 'inactive'}),patch.object(s,'ctl',side_effect=ctl) as calls,patch.object(s,'execute_script') as scripts:
             marker.exists.side_effect=lambda:state['paused']
             marker.unlink.side_effect=lambda **kw:state.update(paused=False)
-            s.set_paused(True)
-            s.start_if_enabled()
+            s.control('pause')
             self.assertEqual(state,dict(active=False,paused=True))
             self.assertEqual(calls.call_count,1)
-            s.set_paused(False)
+            s.control('resume')
             self.assertEqual(state,dict(active=True,paused=False))
-            state.update(active=False)
-            s.start_if_enabled()
-            self.assertTrue(state['active'])
             scripts.assert_not_called()
-    def test_binding(self):
-        for dependency in ('BindsTo=', 'Requires=', 'PartOf=', 'After=vpn-panel.service'):
-            self.assertNotIn(dependency,s.DROP_TEXT)
-        self.assertIn('ConditionPathExists=!'+str(s.STOP),s.DROP_TEXT)
-        self.assertIn('ConditionPathExists=!'+str(s.PROJECT_STOP),s.DROP_TEXT)
-        panel_source=(s.ROOT/'src/panel.py').read_text('utf8')
-        self.assertNotIn('svc.boot()',panel_source)
-        self.assertNotIn('svc.start_if_enabled()',panel_source)
-        self.assertIn('ConditionPathExists=!'+str(s.PAUSE),s.DROP_TEXT)
-        unit=deploy.unit(PurePosixPath('/opt/panel copy'))
-        self.assertNotIn('uninstall',unit+s.DROP_TEXT)
-        self.assertIn('"/opt/panel copy/src/panel.py"',unit)
+
+    def test_manual_only(self):
+        for name in ('deploy.py','src/panel.py','windows/launcher.py'):
+            source=(s.ROOT/name).read_text('utf8')
+            for old in ('NOTIFY_SOCKET','vpn-panel.service',"'apply'",'svc.PANEL'):
+                self.assertNotIn(old,source,name)
+        script=s.verify_script('install').read_text('utf8')
+        for marker in (s.PAUSE,s.STOP):
+            self.assertIn('ConditionPathExists=!'+marker.as_posix(),script)
+        self.assertNotIn('BindsTo=',script)
+
     def test_client_routes(self):
         ip='192.0.2.47'
         source=s.verify_script('install').read_text('utf8').split("'\n",1)[1].rsplit('\nPY',1)[0]
@@ -106,50 +101,76 @@ class Lifecycle(unittest.TestCase):
         for opt in ('ProxyCommand=none','ProxyJump=none','ControlPath=none','StrictHostKeyChecking=yes'):
             self.assertIn(opt,launcher.SSH)
 
-    def test_reload_order_and_pid(self):
-        with patch.object(s,'ctl',return_value='') as ctl, patch.object(s,'status') as status, patch.object(s,'PROJECT_STOP') as marker:
-            marker.exists.return_value=False
-            status.return_value={'MainPID':'123','ActiveState':'active'}
-            deploy.reload_panel(True,True,'123')
-            self.assertEqual(ctl.call_args_list,[call('daemon-reload'),
-                call('show',s.UNIT,'-p','BindsTo,Requires,PartOf','--value'),call('enable',s.PANEL),
-                call('restart',s.PANEL,timeout=150),call('is-active','--quiet',s.PANEL)])
-            with self.assertRaisesRegex(RuntimeError,'进程发生变化'):
-                deploy.reload_panel(True,True,'999')
-            ctl.reset_mock();ctl.return_value=s.PANEL
-            with self.assertRaisesRegex(RuntimeError,'面板依赖'):
-                deploy.reload_panel(True,True,'123')
-            self.assertFalse(any(c.args[0] in ('start','stop','restart') for c in ctl.call_args_list))
+    def test_foreground_shutdown_and_rebind(self):
+        # 使用真实 HTTP、SQLite、线程与空闲子进程，替换 Linux 专用的环境和 journalctl。
+        cfg={'PANEL_PREFIX':'smoke-test','PANEL_PORT':'0','PANEL_PASSWORD':'a'*30,'SERVER_IP':'192.0.2.1'}
+        db=m.Store(':memory:')
+        child=subprocess.Popen([sys.executable,'-B','-u','-c','import time;time.sleep(12)'],
+                               stdout=subprocess.PIPE,text=True)
+        self.addCleanup(lambda:child.kill() if child.poll() is None else None)
+        real_server=panel.server
+        started=threading.Event()
+        observed=[]
+        def bind(app,port):
+            http=real_server(app,port)
+            observed.append(http.server_port)
+            started.set()
+            return http
+        def visit():
+            try:
+                if started.wait(3):
+                    client=http.client.HTTPConnection('127.0.0.1',observed[0],timeout=3)
+                    client.request('GET','/smoke-test/')
+                    observed.append(client.getresponse().status)
+                    client.close()
+            finally:
+                signal.raise_signal(signal.SIGINT)
+        old_handler=signal.getsignal(signal.SIGINT)
+        with (patch.object(panel,'server',side_effect=bind),patch.object(m,'Store',return_value=db),
+              patch.object(s,'installed',return_value=False),patch.object(s,'ctl') as ctl,
+              patch.object(s,'execute_script') as scripts,patch.object(subprocess,'Popen',return_value=child),
+              patch.object(deploy,'check',return_value=cfg),patch.object(s,'STATE') as state,
+              patch.object(deploy.os,'umask')):
+            visitor=threading.Thread(target=visit)
+            visitor.start()
+            deploy.main(['run'])
+            visitor.join(4)
+            state.mkdir.assert_called_once_with(mode=0o700,exist_ok=True)
+            ctl.assert_not_called();scripts.assert_not_called()
+        self.assertEqual(observed[1:],[200])
+        self.assertEqual(signal.getsignal(signal.SIGINT),old_handler)
+        self.assertIsNotNone(child.poll())
+        with self.assertRaises(sqlite3.ProgrammingError):db.db.execute('SELECT 1')
+        with real_server(None,observed[0]) as rebound:
+            self.assertEqual(rebound.server_port,observed[0])
 
-    def test_no_autostart_when_project_stopped(self):
-        with patch.object(s,'PROJECT_STOP') as marker,patch.object(s,'ctl',return_value='') as ctl:
-            marker.exists.return_value=True
-            s.start_if_enabled()
-            ctl.assert_not_called()
-            deploy.reload_panel(True,True,None)
-            self.assertEqual([c.args[0] for c in ctl.call_args_list],['daemon-reload','show','enable'])
+    def test_check_never_starts_panel(self):
+        with (patch.object(deploy,'check') as check,patch.object(deploy.os,'umask'),
+              patch.object(panel,'foreground') as foreground,patch.object(s,'ctl') as ctl):
+            deploy.main(['check'])
+            check.assert_called_once()
+            for action in ('apply','start','stop','rollback'):
+                with self.assertRaises(SystemExit): deploy.main([action])
+            foreground.assert_not_called();ctl.assert_not_called()
 
-    def test_whole_project(self):
-        with (patch.object(deploy.sys,'platform','linux'),patch.object(deploy.os,'geteuid',create=True,return_value=0),
-              patch.object(deploy,'UNIT_FILE') as unit,patch.object(s,'DROP') as drop,
-              patch.object(s,'STATE') as state,patch.object(s,'PROJECT_STOP') as marker,
-              patch.object(s,'STOP') as stop,patch.object(s,'PAUSE') as pause,
-              patch.object(s,'atomic') as atomic,patch.object(s,'ctl') as ctl,
-              patch.object(s,'installed',return_value=True),patch.object(s,'status',return_value={'ActiveState':'inactive'})):
-            for p in (unit,drop,state):p.is_symlink.return_value=False
-            state.stat.return_value=Mock(st_uid=0,st_mode=0o700)
-            unit.read_text.return_value=deploy.unit(s.ROOT);drop.read_text.return_value=s.DROP_TEXT
-            self.assertIn('ConditionPathExists=!'+str(marker),unit.read_text())
-            marker.exists.return_value=False
-            deploy.project('stop')
-            atomic.assert_called_once_with(marker,b'stopped\n')
-            self.assertEqual(ctl.call_args_list,[call('stop',s.PANEL,timeout=100),call('stop',s.UNIT,timeout=100)])
-            for paused,stopped in ((True,False),(False,True),(False,False)):
-                pause.exists.return_value=paused;stop.exists.return_value=stopped
-                ctl.reset_mock();deploy.project('start')
-                self.assertEqual(ctl.call_args_list[:2],[call('start',s.PANEL,timeout=100),call('is-active','--quiet',s.PANEL)])
-                self.assertEqual(call('start',s.UNIT,timeout=100) in ctl.call_args_list,not(paused or stopped))
-            pause.unlink.assert_not_called();stop.unlink.assert_not_called()
+    def test_prefix_settings(self):
+        with patch.object(s,'ROOT') as root:
+            env=root/'.env'
+            env.is_symlink.return_value=False
+            env.stat.return_value=Mock(st_uid=0,st_mode=0o600)
+            base='SERVER_IP=192.0.2.7\nPANEL_PORT=18761\nPANEL_PASSWORD='+'a'*30+'\n'
+            for suffix in ('','PANEL_PREFIX=','PANEL_PREFIX=///','PANEL_PREFIX=../test',
+                           'PANEL_PREFIX=test?token','PANEL_PREFIX=abc/def','PANEL_PREFIX=CHANGE_ME',
+                           'PANEL_PREFIX=ok\nPANEL_PREFIX=again'):
+                env.read_text.return_value=base+suffix
+                with self.assertRaises(ValueError):s.settings()
+            env.read_text.return_value=base+'PANEL_PREFIX=/test-panel01234567/'
+            cfg=s.settings()
+            self.assertEqual(cfg['PANEL_PREFIX'],'test-panel01234567')
+            self.assertEqual(launcher.panel_url(cfg),'http://127.0.0.1:18761/test-panel01234567/')
+            env.read_text.return_value=base.replace('a'*30,'short')+'PANEL_PREFIX=test-panel01234567'
+            with self.assertRaisesRegex(ValueError,'PANEL_PASSWORD'): s.settings()
+            self.assertNotIn('PANEL_PASSWORD',s.settings(connection_only=True))
 
     def test_direct_shell_without_password(self):
         with patch.object(s,'ROOT') as root,patch.object(subprocess,'call',return_value=0) as shell:
@@ -186,26 +207,57 @@ class Lifecycle(unittest.TestCase):
 
 class Http(unittest.TestCase):
     def setUp(self):
-        self.cfg={'PANEL_PASSWORD':'test_password_not_a_real_secret','SERVER_IP':'192.0.2.1'}
+        self.cfg={'PANEL_PREFIX':'test-panel01234567','PANEL_PASSWORD':'test_password_not_a_real_secret','SERVER_IP':'192.0.2.1'}
         self.app=panel.App(self.cfg,m.Store(':memory:'))
         self.server=panel.server(self.app,0)
         self.thread=threading.Thread(target=self.server.serve_forever,daemon=True)
         self.thread.start()
         self.port=self.server.server_port
         self.headers={'Origin':'http://127.0.0.1:'+str(self.port),'Content-Type':'application/json'}
-    def req(self,path,body=None):
+    def req(self,path,body=None,*,raw=False):
+        if not raw:
+            path='/'+self.cfg['PANEL_PREFIX']+path
         con=http.client.HTTPConnection('127.0.0.1',self.port,timeout=3)
         con.request('GET' if body is None else 'POST',path,None if body is None else json.dumps(body),self.headers)
         r=con.getresponse();data=r.read();con.close()
         return r,data
     def tearDown(self):
         self.server.shutdown();self.server.server_close();self.thread.join();self.app.store.db.close()
+    def test_head_prefix(self):
+        base='/'+self.cfg['PANEL_PREFIX']
+        for path,code in [('/',404),('/wrong/',404),(base,301),(base+'/',200)]:
+            with self.subTest(code=code):
+                con=http.client.HTTPConnection('127.0.0.1',self.port,timeout=3)
+                con.request('HEAD',path)
+                response=con.getresponse()
+                self.assertEqual((response.status,response.read()),(code,b''))
+                con.close()
+
+    def test_prefix_gate(self):
+        prefix='/'+self.cfg['PANEL_PREFIX']
+        for path in ('/', '/app.js','/style.css','/api/status','/other/',prefix+'X/',
+                     prefix+'X/api/status','/other'+prefix+'/',prefix+'%2Fapp.js'):
+            r,data=self.req(path,raw=True)
+            self.assertEqual((r.status,data),(404,b''),path)
+            self.assertIsNone(r.getheader('Location'))
+        for path in ('/api/login','/api/search','/api/action','/api/client','/api/import','/api/logout'):
+            r,_=self.req(path,{'password':self.cfg['PANEL_PASSWORD']},raw=True)
+            self.assertEqual(r.status,404)
+        self.assertFalse(self.app.sessions)
+        r,_=self.req(prefix,raw=True)
+        self.assertEqual((r.status,r.getheader('Location')),(301,prefix+'/'))
+        for path in ('/','/app.js','/style.css'):
+            self.assertEqual(self.req(path)[0].status,200)
+
     def test_boundaries(self):
         self.assertEqual(self.req('/api/status')[0].status,401)
         r,b=self.req('/api/login',{'password':self.cfg['PANEL_PASSWORD']})
         self.assertEqual(r.status,200)
+        self.assertIn('Path=/'+self.cfg['PANEL_PREFIX']+'/;',r.getheader('Set-Cookie'))
         self.headers['Cookie']=r.getheader('Set-Cookie').split(';')[0]
         self.assertEqual(self.req('/.env')[0].status,404)
+        self.assertEqual(self.req('/api/status',raw=True)[0].status,404)
+        self.assertEqual(self.req('/api/status')[0].status,200)
         self.assertNotIn(self.cfg['PANEL_PASSWORD'].encode(),self.req('/api/status')[1])
         self.assertEqual(self.req('/api/action',{'action':'pause'})[0].status,403)
         self.headers['X-CSRF']=json.loads(b)['csrf']
@@ -214,10 +266,15 @@ class Http(unittest.TestCase):
             r,raw=self.req('/api/client',{'password':self.cfg['PANEL_PASSWORD']})
             self.assertEqual((r.status,raw),(200,b'example'))
             self.assertIn('clash.yaml',r.getheader('Content-Disposition'))
+            self.assertEqual(self.req('/api/client',{'password':self.cfg['PANEL_PASSWORD']},raw=True)[0].status,404)
             export.assert_called_once_with(self.cfg['SERVER_IP'])
         for action in ['run','uninstall','install','log-on']:
             self.assertEqual(self.req('/api/action',{'action':action})[0].status,403)
         self.assertEqual(self.req('/api/action',{'action':'uninstall','password':self.cfg['PANEL_PASSWORD']})[0].status,400)
+        out,_=self.req('/api/logout',{})
+        self.assertIn('Path=/'+self.cfg['PANEL_PREFIX']+'/;',out.getheader('Set-Cookie'))
+        self.assertIn('Max-Age=0',out.getheader('Set-Cookie'))
+        self.assertEqual(self.req('/api/status')[0].status,401)
         self.headers['Origin']='http://example.com'
         self.assertEqual(self.req('/api/action',{'action':'pause'})[0].status,403)
         self.headers['Host']='example.com'

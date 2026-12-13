@@ -11,7 +11,7 @@ DEFAULT = 'default'
 PREFIX = 'vp-'
 SUFFIX = '@account.invalid'
 BASE_MARK = 0x56500000
-QOS_CAP = svc.DROP.parent / '91-vpn-panel-qos.conf'
+QOS_CAP = svc.UNIT_OVERRIDES / '91-vpn-panel-qos.conf'
 CAP_TEXT = '# vpn-panel qos v1\n[Service]\nCapabilityBoundingSet=CAP_NET_RAW\n'
 
 

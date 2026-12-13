@@ -1,5 +1,6 @@
 """Windows 入口。只上传允许清单中的文件，不覆盖服务器既有项目。"""
 import base64, ipaddress, subprocess, sys, time, webbrowser
+from urllib.error import HTTPError
 from urllib.request import build_opener, ProxyHandler
 from pathlib import Path
 
@@ -60,29 +61,37 @@ for name,encoded in files.items():
     if path.read_bytes()!=raw:
         raise ValueError('传输校验失败')
 print('UPLOAD OK',len(files))
-sys.exit(subprocess.call(['python3','-B','-u',str(base/'deploy.py'),'apply']))
+sys.exit(subprocess.call(['python3','-B','-u',str(base/'deploy.py'),'check']))
 '''
 
 
+def panel_url(cfg):
+    return f"http://127.0.0.1:{int(cfg['PANEL_PORT'])}/{svc.clean_prefix(cfg['PANEL_PREFIX'])}/"
+
+
 def connect(open_page=True):
-    cfg=svc.settings()
+    cfg=svc.settings(connection_only=True)
     port=int(cfg['PANEL_PORT'])
-    url=f'http://127.0.0.1:{port}/'
+    url=panel_url(cfg)
     proc=subprocess.Popen(SSH+['-o','ExitOnForwardFailure=yes','-N','-L',f'127.0.0.1:{port}:127.0.0.1:{port}',cfg['SERVER_IP']])
     try:
-        for _ in range(220):
+        deadline=time.monotonic()+66
+        while time.monotonic()<deadline:
             if proc.poll() is not None:
                 raise SystemExit('SSH 未连接。请检查网络或本地端口是否已被使用。')
             time.sleep(.3)
             try:
                 with build_opener(ProxyHandler({})).open(url,timeout=1) as response:
-                    if b'/app.js' in response.read() and proc.poll() is None:
+                    if b'./app.js' in response.read() and proc.poll() is None:
                         break
+            except HTTPError as error:
+                if error.code==404:
+                    raise SystemExit('面板入口不存在，请核对两端 .env 的 PANEL_PREFIX') from None
             except OSError:
                 pass
         else:
-            raise SystemExit('面板没有响应，请检查服务器面板服务。')
-        print('面板已连接',url,'\n密码在项目 .env 的 PANEL_PASSWORD。关闭这个窗口只会断开管理隧道。')
+            raise SystemExit('请在服务器项目目录前台启动面板，并核对两端 .env 的 PANEL_PREFIX 和 PANEL_PORT。')
+        print('面板已连接','\n密码在项目 .env 的 PANEL_PASSWORD。关闭这个窗口只会断开管理隧道。')
         if open_page:
             webbrowser.open(url)
         proc.wait()
@@ -95,7 +104,7 @@ if __name__=='__main__':
     mode=sys.argv[1:] or ['open']
     if mode==['deploy']:
         command(upload(),timeout=220)
-        connect()
+        print('已上传并检查。请在服务器项目目录运行 python3 -B -u deploy.py run')
     elif mode==['open']:
         connect()
     elif mode==['ssh']:

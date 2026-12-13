@@ -6,25 +6,24 @@ ROOT = Path(__file__).resolve().parents[1]
 BASE = Path('/root/my-vpn')
 STATE = Path('/var/lib/vpn-panel')
 UNIT = 'my-vpn.service'
-PANEL = 'vpn-panel.service'
-DROP = Path('/etc/systemd/system') / (UNIT + '.d') / '90-vpn-panel.conf'
+UNIT_OVERRIDES = Path('/etc/systemd/system') / (UNIT + '.d')
 PAUSE = STATE / 'paused'
 STOP = STATE / 'stopped'
-PROJECT_STOP = STATE / 'project-stopped'
 FILES = {'config.json', 'INSTALL.json', 'clash.yaml', 'xray', UNIT}
-DROP_TEXT = f'''# vpn-panel managed v1
-[Unit]
-ConditionPathExists=!{PROJECT_STOP}
-ConditionPathExists=!{PAUSE}
-ConditionPathExists=!{STOP}
-'''
 HASHES = {
-    'install':'399c0b20428acf7d358c134601fcfc122f134624bf9b55f4f90d4607ff8823cc',
+    'install':'fd7b1b9b9655e5d1bca36751bc7b733f8ec65b595395bd101ee415e7231df981',
     'uninstall':'9f9994c3650209f4dddf7a364da5b29f732fd2a983e843772b888b317913d94b',
 }
 
 
-def settings():
+def clean_prefix(value):
+    prefix = value.strip().strip('/')
+    if not re.fullmatch(r'[A-Za-z0-9-]{1,128}',prefix):
+        raise ValueError('请在 .env 设置 PANEL_PREFIX，只允许 1 到 128 个英文字母、数字或连字符')
+    return prefix
+
+
+def settings(*,connection_only=False):
     path = ROOT / '.env'
     if os.name == 'posix' and (path.is_symlink() or path.stat().st_uid or path.stat().st_mode & 0o077):
         raise ValueError('请把 .env 设为 root 所有，权限 600')
@@ -33,12 +32,19 @@ def settings():
         if not line.strip() or line.lstrip().startswith('#'):
             continue
         key, value = line.split('=', 1)
-        if key in data or key not in ('SERVER_IP', 'PANEL_PORT', 'PANEL_PASSWORD'):
+        if key in data or key not in ('SERVER_IP', 'PANEL_PORT', 'PANEL_PASSWORD', 'PANEL_PREFIX'):
             raise ValueError('未知或重复的配置项')
         data[key] = value.strip()
+    data['PANEL_PREFIX'] = clean_prefix(data.get('PANEL_PREFIX',''))
+    if not data.get('SERVER_IP') or not data.get('PANEL_PORT'):
+        raise ValueError('请补全 .env 的 SERVER_IP 和 PANEL_PORT')
     ipaddress.IPv4Address(data['SERVER_IP'])
-    if not 1024 <= int(data['PANEL_PORT']) <= 65535 or not re.fullmatch('[a-zA-Z0-9_-]{24,128}', data['PANEL_PASSWORD']):
-        raise ValueError('端口或密码格式不正确')
+    if not 1024 <= int(data['PANEL_PORT']) <= 65535:
+        raise ValueError('PANEL_PORT 必须在 1024 到 65535 之间')
+    if connection_only:
+        return {key:data[key] for key in ('SERVER_IP','PANEL_PORT','PANEL_PREFIX')}
+    if not re.fullmatch(r'[a-zA-Z0-9_-]{24,128}',data.get('PANEL_PASSWORD','')):
+        raise ValueError('PANEL_PASSWORD 需要 24 到 128 位，只能用英文字母、数字、下划线和连字符')
     return data
 
 
@@ -91,15 +97,6 @@ def status():
     if s.get('FragmentPath') and Path(s['FragmentPath']).resolve() != BASE / UNIT:
         raise ValueError('同名服务属于其他安装')
     return s
-
-
-def start_if_enabled():
-    # 仅供显式启动整个项目使用。面板重启不应改变 VPN 的运行状态。
-    if any(p.exists() for p in (PROJECT_STOP, PAUSE, STOP)) or not installed():
-        return
-    if status()['ActiveState'] != 'active':
-        ctl('start', UNIT, timeout=100)
-        ctl('is-active', '--quiet', UNIT)
 
 
 def control(action):
