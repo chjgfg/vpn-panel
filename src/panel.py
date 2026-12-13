@@ -10,7 +10,8 @@ if __name__ == '__main__' and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src import service as svc, monitor, accounts, history
 
-ASSETS = {'/': ('index.html','text/html'), '/app.js': ('app.js','text/javascript'), '/style.css':('style.css','text/css')}
+ASSETS = {'/': ('index.html','text/html'), '/app.js': ('app.js','text/javascript'), '/style.css':('style.css','text/css'),
+          '/favicon.svg':('favicon.svg','image/svg+xml')}
 ACTIONS = {'start':'启动 VPN', 'stop':'停止 VPN', 'restart':'重启 VPN', 'add-user':'新增账号', 'limit':'调整限速', 'pause':'暂停 VPN', 'resume':'继续 VPN', 'install':'安装 VPN', 'uninstall':'卸载 VPN',
            'log-on':'开启访问记录', 'log-off':'关闭访问记录'}
 

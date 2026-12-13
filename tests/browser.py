@@ -1,6 +1,7 @@
 """可选的 Edge 端到端测试。示例地址来自文档保留网段，不连接真实服务器。"""
 import math, sys, threading, time, secrets
 from pathlib import Path
+from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from playwright.sync_api import sync_playwright, expect
 from src import monitor, panel
@@ -25,6 +26,52 @@ def example():
     return db
 
 
+def check_polling(page,app):
+    # 只使用本地内存数据，服务操作由替身接收。
+    app.preview=False
+    app.store.info.update(active=True,paused=False,stopped=False)
+    page.evaluate('refresh()')
+    controls=['#switchVpn','#restartVpn','#stopVpn','#download','#manage .logging']
+    def ready():
+        assert page.is_hidden('#notice') and page.is_hidden('#toast')
+        assert page.inner_text('#status')=='运行中'
+        assert all(page.is_enabled(key) for key in controls)
+    ready()
+    page.route('**/api/status',lambda r:r.abort(),times=1)
+    page.evaluate('refresh()')
+    ready()
+    for selector in controls:
+        page.click(selector)
+        expect(page.locator('#confirm')).to_be_visible()
+        page.click('#cancel')
+    page.click('[data-tab=overview]')
+    page.locator('#ips .ip').first.click()
+    page.wait_for_selector('#detail[open]')
+    page.route('**/api/ip?*',lambda r:r.abort(),times=1)
+    page.evaluate('refresh()')
+    assert page.is_visible('#ipdata table')
+    page.click('#closeDetail')
+    page.click('[data-tab=manage]')
+    ready()
+    app.store.error='采样失败，显示上次数据'
+    page.evaluate('refresh()')
+    ready()
+    app.store.error=''
+    app.store.busy='暂停 VPN'
+    page.evaluate('refresh()')
+    assert all(page.is_disabled(key) for key in controls)
+    app.store.busy=''
+    expect(page.locator('#restartVpn')).to_be_enabled(timeout=7000)
+    ready()
+    page.click('#restartVpn')
+    page.click('#commit')
+    expect(page.locator('#actionError')).to_have_text('测试操作未执行')
+    page.click('#cancel')
+    app.preview=True
+    page.evaluate('refresh()')
+    print('Edge PASS · silent polling, detail failure, 5 action dialogs, busy lock, automatic recovery')
+
+
 def main():
     pw=secrets.token_urlsafe(28)
     prefix=secrets.token_hex(16)
@@ -43,6 +90,16 @@ def main():
         assert page.goto(origin+'/'+prefix).status==200
         assert page.url==origin+'/'+prefix+'/'
         assert page.evaluate('document.styleSheets.length')>0
+        assert page.title()=='潮汐 VPN'
+        icon=page.locator('link[rel=icon]').evaluate('link=>link.href')
+        assert icon==page.url+'favicon.svg'
+        assert page.request.get(icon).headers['content-type'].startswith('image/svg+xml')
+        page.evaluate('async url=>{const img=new Image();img.src=url;await img.decode()}',icon)
+        form=page.locator('#loginForm').inner_html()
+        assert '.env' not in form and 'PANEL_PASSWORD' not in form
+        assert page.get_attribute('#pass','placeholder')=='请输入密码'
+        assert page.inner_text('#loginForm button')=='登录'
+        print('Edge PASS · tab title, prefixed SVG decoded, login copy')
         page.fill('#pass',pw);page.click('#loginForm button');page.wait_for_selector('#ips .ip')
         assert page.inner_text('#online')=='2'
         assert any(c['name']=='vp_sid' and c['path']=='/'+prefix+'/' for c in page.context.cookies())
@@ -56,12 +113,18 @@ def main():
         page.fill('#find','198.51.100.86');expect(rows).to_have_count(1)
         page.fill('#find','unmatched');expect(rows).to_have_count(0)
         page.fill('#find','DOCS.EXAMPLE.ORG');expect(rows).to_have_count(3)
+        page.route('**/api/search',lambda r:r.abort(),times=1)
+        page.evaluate('renderHistory()')
+        assert page.is_hidden('#toast') and rows.count()==3
         page.click('[data-tab=manage]');assert page.is_disabled('[data-action=uninstall]')
         assert page.is_disabled('#stopVpn') and page.is_disabled('#restartVpn')
         for active,paused,text in [(True,False,'暂停 VPN'),(False,True,'继续 VPN'),(False,False,'启动 VPN')]:
             app.store.info.update(active=active,paused=paused,stopped=not(active or paused))
             page.evaluate('refresh()')
             expect(page.locator('#switchVpn')).to_have_text(text)
+        with patch.object(app,'operate',return_value=(409,'测试操作未执行')) as operation:
+            check_polling(page,app)
+            operation.assert_called_once()
         page.set_viewport_size({'width':390,'height':844})
         for t in ('manage','history','overview'):
             page.click('[data-tab='+t+']');assert page.evaluate('document.body.scrollWidth <= innerWidth'),t

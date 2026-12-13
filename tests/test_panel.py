@@ -305,7 +305,7 @@ class Http(unittest.TestCase):
 
     def test_prefix_gate(self):
         prefix='/'+self.cfg['PANEL_PREFIX']
-        for path in ('/', '/app.js','/style.css','/api/status','/other/',prefix+'X/',
+        for path in ('/', '/app.js','/style.css','/favicon.svg','/api/status','/other/',prefix+'X/',
                      prefix+'X/api/status','/other'+prefix+'/',prefix+'%2Fapp.js'):
             r,data=self.req(path,raw=True)
             self.assertEqual((r.status,data),(404,b''),path)
@@ -316,7 +316,7 @@ class Http(unittest.TestCase):
         self.assertFalse(self.app.sessions)
         r,_=self.req(prefix,raw=True)
         self.assertEqual((r.status,r.getheader('Location')),(301,prefix+'/'))
-        for path in ('/','/app.js','/style.css'):
+        for path in ('/','/app.js','/style.css','/favicon.svg'):
             self.assertEqual(self.req(path)[0].status,200)
 
     def test_boundaries(self):

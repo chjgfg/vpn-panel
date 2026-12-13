@@ -1,8 +1,8 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>潮汐 · VPN 控制台</title><link rel="stylesheet" href="./style.css"><script defer src="./app.js"></script></head>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>潮汐 VPN</title><link rel="icon" type="image/svg+xml" href="./favicon.svg"><link rel="stylesheet" href="./style.css"><script defer src="./app.js"></script></head>
 <body>
 <svg class="symbols" xmlns="http://www.w3.org/2000/svg"><symbol id="wave" viewBox="0 0 36 36"><rect x="0" y="0" rx="10" width="36" height="36" fill="#096b59"/><path d="M7 18 Q12 10 18 16 T29 14 M7 24 Q12 16 18 22 T29 20" stroke="white" stroke-width="2.5" stroke-linecap="round" fill="none"/></symbol></svg>
-<section id="login" hidden><form id="loginForm"><svg class="logo"><use href="#wave"/></svg><h1>潮汐 <span>VPN 控制台</span></h1><p>使用服务器项目 .env 中的面板密码登录。</p><label>面板密码<input type="password" id="pass" autocomplete="current-password" required placeholder="PANEL_PASSWORD"></label><button class="primary">登录控制台</button><small id="loginError" role="alert"></small></form></section>
+<section id="login" hidden><form id="loginForm"><svg class="logo"><use href="#wave"/></svg><h1>潮汐 <span>VPN 控制台</span></h1><label>密码<input type="password" id="pass" autocomplete="current-password" required placeholder="请输入密码"></label><button class="primary">登录</button><small id="loginError" role="alert"></small></form></section>
 <div id="main" hidden>
 <header><div class="bar"><div class="brand"><svg class="logo"><use href="#wave"/></svg>潮汐 <span>VPN</span></div><nav><button class="selected" data-tab="overview">流量概览</button><button data-tab="history">访问记录</button><button data-tab="manage">服务管理</button></nav><button id="logout">退出登录</button></div></header>
 <main><div id="notice" hidden role="alert"></div><div class="heading"><div><div class="eyebrow" id="server"></div><h1 id="title">流量概览</h1></div><div class="right"><span id="status"></span><button id="toggle" class="primary">暂停 VPN</button></div></div>

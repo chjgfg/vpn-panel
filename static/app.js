@@ -44,7 +44,7 @@ function renderIPs(){const q=$('search').value.trim().toLowerCase();let live=new
  const list=state.ips.filter(r=>r[0].includes(q)).sort((a,b)=>(live.get(b[0])||0)-(live.get(a[0])||0));$('ipcount').textContent='· '+list.length;
  display(table(['来源 IP','状态','在线连接','今日流量','累计上传','累计下载','最后出现',''],list.map(([ip,u,d,n,f,t,today])=>[ipLink(ip),badge(live.has(ip)?'在线':'离线',live.has(ip)),live.get(ip)||0,size(today),size(u),size(d),clock(t),`<button class="ip" data-ip="${esc(ip)}">详情 ›</button>`]),q?'没有匹配的 IP':'等待客户端连接，采样后将在这里显示来源 IP'),'ips')}
 let historySeq=0, historyTimer, historyPage=1, historyPending=false;
-async function renderHistory(){
+async function renderHistory(manual=false){
  if(!csrf || tab!=='history' || historyPending)return;
  const seq=++historySeq, q=$('find').value.trim();
  historyPending=true;
@@ -57,27 +57,27 @@ async function renderHistory(){
   $('prevPage').disabled=historyPage<=1;$('nextPage').disabled=historyPage>=pages;
   const rows=result.rows.map(([ts,user,ip,proto,host,port,url])=>[clock(ts),ip?ipLink(ip):'—',esc(proto.toUpperCase()),esc(host),port]);
   display(table(['时间','来源 IP','协议','目标域名或 IP','端口'],rows,q?'没有匹配的访问记录':state.info.logging?'等待新的访问记录':'尚未开启访问记录，之前的访问无法补录'),'visits');
- }catch(e){if(seq===historySeq&&state)toast(e.message)}
+ }catch(e){if(manual&&seq===historySeq&&state)toast(e.message)}
  finally{if(seq===historySeq)historyPending=false}
 }
 function queryPage(page,delay=0){
  ++historySeq;historyPage=page;historyPending=true;clearTimeout(historyTimer);
- historyTimer=setTimeout(()=>{historyPending=false;renderHistory()},delay);
+ historyTimer=setTimeout(()=>{historyPending=false;renderHistory(true)},delay);
 }
 $('search').oninput=renderIPs;$('find').oninput=()=>queryPage(1,250);
 $('prevPage').onclick=()=>queryPage(Math.max(1,historyPage-1));
 $('nextPage').onclick=()=>queryPage(historyPage+1);
-function render(){const s=state,i=s.info,locked=!!(s.busy||s.error||s.preview);
+function render(){const s=state,i=s.info,locked=!!(s.busy||s.preview||!s.last);
  $('server').textContent=`${s.server}  /  TCP 443`;
- let msg=[s.preview?'演示数据 · 所有服务操作已锁定':'',s.error,s.journal,s.busy?`正在执行「${s.busy}」…`:''].filter(Boolean).join('　');$('notice').textContent=msg;$('notice').hidden=!msg;
- $('status').innerHTML=badge(s.error?'状态未知':i.active?'运行中':!i.present?'未安装':i.paused?'已暂停':i.state==='failed'?'运行失败':'已停止',i.active&&!s.error);
+ let msg=[s.preview?'演示数据 · 所有服务操作已锁定':'',s.busy?`正在执行「${s.busy}」…`:''].filter(Boolean).join('　');$('notice').textContent=msg;$('notice').hidden=!msg;
+ $('status').innerHTML=badge(!s.last?'获取中':i.active?'运行中':!i.present?'未安装':i.paused?'已暂停':i.state==='failed'?'运行失败':'已停止',i.active);
  const primary=i.active?'pause':i.paused?'resume':'start';
  for(const b of [$('toggle'),$('switchVpn')]){b.textContent=actions[primary][0];b.disabled=locked||!i.present;b.onclick=()=>confirmAction(primary)}
  $('stopVpn').disabled=locked||!i.present||!!i.stopped;
  $('restartVpn').disabled=locked||!i.active;
  const sum=p=>s.days.reduce((n,[d,u,v])=>n+(d.startsWith(p)?u+v:0),0);
  $('today').innerHTML=metric(sum(s.today));$('month').innerHTML=metric(sum(s.today.slice(0,7)));$('online').textContent=new Set(s.live.map(r=>r.ip)).size;$('connections').textContent=s.live.length;$('total').textContent=`已记录 ${s.ips.length} 个来源 IP`;
- $('sync').textContent=`最近采样 ${clock(s.last)} · 北京时间`;
+ $('sync').textContent=[`最近采样 ${clock(s.last)} · 北京时间`,s.error,s.journal].filter(Boolean).join(' · ');
  if(tab==='overview'){renderIPs();plot()}
  if(tab==='history')renderHistory();
  $('lognote').textContent=i.logging?'已开启 · 仅保存采集期间可识别的目标地址':'已关闭 · 可查看保留期内的历史记录';
@@ -92,7 +92,7 @@ async function detail(ip){const d=await api('ip?ip='+encodeURIComponent(ip));if(
  display(`<p>首次观测 ${clock(first?.[4])}　·　最近观测 ${clock(last?.[5])}　·　观测连接 ${d.days.reduce((n,x)=>n+x[3],0)} 次</p><h3>当前连接</h3>`+table(['来源端口','往返延迟','连接上传','连接下载','上传速率','下载速率'],d.live.map(x=>[x.port,x.rtt?x.rtt+' ms':'—',size(x.up),size(x.down),size(x.tx)+'/s',size(x.rx)+'/s']),'目前没有活跃连接')+'<h3>每日流量</h3>'+table(['日期','上传','下载','合计','观测连接'],d.days.map(([t,u,v,n])=>[t,size(u),size(v),size(u+v),n]))+'<h3>常用目标 · 按记录次数</h3>'+table(['域名或 IP','次数','最近访问'],d.hosts.map(([h,n,t])=>[esc(h),n,clock(t)]))+'<h3>最近访问 · 最多 200 条</h3>'+table(['时间','来源端口','协议','目标地址','端口'],d.visits.map(([ts,p,proto,h,t])=>[clock(ts),p,esc(proto),esc(h),t])),'ipdata');
  if(!$('detail').open)$('detail').showModal();
 }
-document.addEventListener('click',e=>{const ip=e.target.closest('[data-ip]')?.dataset.ip;if(ip){selected=ip;detail(ip).catch(e=>toast(e.message))}});
+document.addEventListener('click',e=>{const ip=e.target.closest('[data-ip]')?.dataset.ip;if(ip){selected=ip;detail(ip).catch(e=>{if(selected===ip){selected='';toast(e.message)}})}});
 $('closeDetail').onclick=()=>$('detail').close();$('detail').onclose=()=>{selected=''};
 $('stopVpn').onclick=()=>confirmAction('stop');
 $('restartVpn').onclick=()=>confirmAction('restart');
@@ -111,6 +111,25 @@ $('actionForm').onsubmit=async e=>{e.preventDefault();$('commit').disabled=true;
   const link=document.createElement('a');link.href=URL.createObjectURL(await res.blob());link.download='clash.yaml';link.click();
   setTimeout(()=>URL.revokeObjectURL(link.href),30000);$('confirm').close();toast('配置已校验，正在下载');return;
  }
- let r=await api('action',{action:choice,password:$('again').value,confirm:$('phrase').value});$('confirm').close();toast(r.message);await refresh()}catch(e){$('actionError').textContent=e.message}finally{$('commit').disabled=false}};
-async function refresh(){if(busy)return;busy=true;try{state=await api('status');csrf=state.csrf;$('login').hidden=true;$('main').hidden=false;render();if(selected)await detail(selected)}catch(e){if(state){state.error='连接中断，显示上次数据。请检查 SSH 隧道。';render()}else{$('login').hidden=false;if(e.message!=='请登录')$('loginError').textContent=e.message}}finally{busy=false}}
-refresh();setInterval(()=>{if(csrf&&!document.hidden)refresh()},2500);
+ let r=await api('action',{action:choice,password:$('again').value,confirm:$('phrase').value});$('confirm').close();toast(r.message);await refresh()}catch(e){$('actionError').textContent=e.name==='TimeoutError'||e.name==='TypeError'?'未收到服务器确认，请先核对操作记录。':e.message}finally{$('commit').disabled=false}};
+async function refresh(){
+ if(busy)return;
+ busy=true;
+ try{
+  let next;
+  try{next=await api('status')}
+  catch(e){
+   // 保留最后一次成功的快照。401 已由 api 处理，首次加载失败需给出提示。
+   if(!state){$('login').hidden=false;if(e.message!=='请登录')$('loginError').textContent='暂时无法读取状态，请稍后重试。'}
+   return;
+  }
+  state=next;csrf=state.csrf;
+  $('login').hidden=true;$('main').hidden=false;
+  render();
+  if(selected&&$('detail').open){
+   try{await detail(selected)}catch{/* 保留详情，下一轮再读。 */}
+  }
+ }finally{busy=false}
+}
+refresh();
+setInterval(()=>{if(csrf&&!document.hidden)refresh()},5000);
