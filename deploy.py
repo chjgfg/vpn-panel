@@ -15,6 +15,7 @@ def unit(root):
     return MARK+f'''[Unit]
 Description=Private VPN panel
 After=network.target
+ConditionPathExists=!{svc.PROJECT_STOP}
 [Service]
 Type=notify
 ExecStart=/usr/bin/python3 -B -u "{path}"
@@ -24,7 +25,8 @@ PrivateTmp=yes
 NoNewPrivileges=yes
 TimeoutStartSec=40s
 TimeoutStopSec=30s
-Restart=no
+Restart=on-failure
+RestartSec=5s
 [Install]
 WantedBy=multi-user.target
 '''
@@ -69,13 +71,59 @@ def check():
     return present
 
 
+def require_independent():
+    deps=svc.ctl('show',svc.UNIT,'-p','BindsTo,Requires,PartOf','--value').split()
+    if svc.PANEL in deps:
+        raise RuntimeError('仍有面板依赖，已阻止面板重启。请检查额外的 systemd 配置')
+
+
+def project(action):
+    if action not in ('stop','start') or sys.platform != 'linux' or os.geteuid()!=0:
+        raise SystemExit('请在 Ubuntu 上以 root 执行 start 或 stop')
+    for path,text in ((UNIT_FILE,unit(svc.ROOT)),(svc.DROP,svc.DROP_TEXT)):
+        if path.is_symlink() or not path.is_file() or path.read_text()!=text:
+            raise SystemExit('请先在当前项目目录执行 deploy.py apply')
+    if svc.STATE.is_symlink() or svc.STATE.stat().st_uid or svc.STATE.stat().st_mode & 0o077:
+        raise SystemExit('状态目录权限不安全')
+    if action=='stop':
+        # 先关管理入口，阻止新的控制请求。独立标志保留原有暂停/停止选择。
+        svc.atomic(svc.PROJECT_STOP,b'stopped\n')
+        svc.ctl('stop',svc.PANEL,timeout=100)
+        if svc.installed():
+            svc.ctl('stop',svc.UNIT,timeout=100)
+        print('整个项目已停止，原有 VPN 暂停和停止标志保留')
+    else:
+        svc.PROJECT_STOP.unlink(missing_ok=True)
+        svc.ctl('start',svc.PANEL,timeout=100)
+        svc.ctl('is-active','--quiet',svc.PANEL)
+        svc.start_if_enabled()
+        print('面板已启动，VPN 按原有状态处理')
+
+
+def reload_panel(present,prior,pid):
+    # 先让 PID 1 丢弃旧版 BindsTo 边，再操作面板，否则首次升级就会断线。
+    svc.ctl('daemon-reload')
+    if present:
+        require_independent()
+    svc.ctl('enable',svc.PANEL)
+    if not svc.PROJECT_STOP.exists():
+        svc.ctl('restart' if prior else 'start',svc.PANEL,timeout=150)
+        svc.ctl('is-active','--quiet',svc.PANEL)
+    if pid:
+        current=svc.status()
+        if current['ActiveState']!='active' or current['MainPID']!=pid:
+            raise RuntimeError('部署期间 VPN 进程发生变化，请检查服务日志')
+
+
 def apply():
     present=check()
-    active=present and svc.status()['ActiveState']=='active'
+    current=svc.status() if present else {}
+    active=current.get('ActiveState')=='active'
+    pid=current['MainPID'] if active else None
     prior=UNIT_FILE.exists()
     if prior and UNIT_FILE.read_text()==unit(svc.ROOT) and svc.DROP.exists() and svc.DROP.read_text()==svc.DROP_TEXT:
-        print('重新加载当前面板，运行中的 VPN 会联动重启')
-        svc.ctl('restart',svc.PANEL,timeout=150)
+        reload_panel(present,prior,pid)
+        print('面板配置已生效，未请求重启 VPN')
         return
     svc.STATE.mkdir(mode=0o700,exist_ok=True)
     backup=svc.STATE/('before-'+str(time.time_ns()))
@@ -86,35 +134,23 @@ def apply():
     if present:
         svc.atomic(backup/'my-vpn.service.original',(svc.BASE/svc.UNIT).read_bytes())
         svc.atomic(backup/'original-status.txt',svc.ctl('show',svc.UNIT,'-p','ActiveState,MainPID,UnitFileState,DropInPaths,BindsTo,After').encode())
-    svc.atomic(backup/'state.json',json.dumps({'active':active,'paused':svc.PAUSE.exists(),'prior':prior}).encode())
+    svc.atomic(backup/'state.json',json.dumps({'active':active,'paused':svc.PAUSE.exists(),'stopped':svc.STOP.exists(),
+        'project_stopped':svc.PROJECT_STOP.exists(),'prior':prior}).encode())
     print('BACKUP',backup,flush=True)
-    if present and not active and not prior:
+    if present and not active and not prior and not svc.STOP.exists() and not svc.PAUSE.exists():
         svc.atomic(svc.PAUSE,b'paused\n')
     try:
         svc.DROP.parent.mkdir(mode=0o755,exist_ok=True)
         svc.atomic(UNIT_FILE,unit(svc.ROOT).encode(),0o644)
-        # 首次接管先让面板就绪，再让 systemd 加载绑定，避免运行中的 VPN 失去依赖。
-        svc.ctl('enable',svc.PANEL)
         svc.atomic(svc.DROP,svc.DROP_TEXT.encode(),0o644)
-        svc.ctl('restart' if prior else 'start',svc.PANEL,timeout=150)
-        svc.ctl('daemon-reload')
-        svc.ctl('is-active','--quiet',svc.PANEL)
-        if present and svc.PANEL not in svc.ctl('show',svc.UNIT,'-p','BindsTo','--value').split():
-            raise RuntimeError('服务联动未生效')
-        if active:
-            for _ in range(30):
-                if svc.status()['ActiveState']=='active':
-                    break
-                time.sleep(.5)
-            else:
-                raise RuntimeError('代理未恢复')
+        reload_panel(present,prior,pid)
     except BaseException:
-        restore(backup)
+        restore(backup,failed_apply=True)
         raise
     print('PANEL OK · 仅回环地址，未开放公网端口')
 
 
-def restore(backup):
+def restore(backup,failed_apply=False):
     if backup.parent!=svc.STATE or not re.fullmatch(r'before-\d+',backup.name) or backup.is_symlink():
         raise SystemExit('备份路径无效')
     meta=json.loads((backup/'state.json').read_bytes())
@@ -129,18 +165,23 @@ def restore(backup):
             svc.atomic(path,copy.read_bytes(),0o644)
         else:
             path.unlink(missing_ok=True)
-    if meta['paused']:
-        svc.atomic(svc.PAUSE,b'paused\n')
-    else:
-        svc.PAUSE.unlink(missing_ok=True)
+    for key,marker in (('paused',svc.PAUSE),('stopped',svc.STOP),('project_stopped',svc.PROJECT_STOP)):
+        if key not in meta:
+            continue
+        if meta[key]:
+            svc.atomic(marker,b'1\n')
+        else:
+            marker.unlink(missing_ok=True)
     svc.ctl('daemon-reload')
     if meta['prior']:
-        svc.ctl('restart',svc.PANEL,timeout=150)
+        # 升级失败时禁止重启刚恢复旧强依赖的面板。保留运行中的 Xray。
+        if not failed_apply and not svc.PROJECT_STOP.exists():
+            svc.ctl('restart',svc.PANEL,timeout=150)
     else:
         os_result=subprocess.run(['systemctl','stop',svc.PANEL],capture_output=True,timeout=100)
         if os_result.returncode and svc.ctl('show',svc.PANEL,'-p','ActiveState','--value')=='active':
             raise RuntimeError('面板未停止')
-    if svc.installed():
+    if not failed_apply and svc.installed():
         svc.ctl('start' if meta['active'] else 'stop',svc.UNIT,timeout=100)
     print('已恢复部署前的服务联动设置，未卸载 VPN')
 
@@ -152,7 +193,9 @@ if __name__=='__main__':
         check()
     elif args==['apply']:
         apply()
+    elif args in (['start'],['stop']):
+        project(args[0])
     elif len(args)==2 and args[0]=='rollback':
         restore(Path(args[1]))
     else:
-        raise SystemExit('python3 -B deploy.py check | apply | rollback 备份路径')
+        raise SystemExit('python3 -B deploy.py check | apply | start | stop | rollback 备份路径')

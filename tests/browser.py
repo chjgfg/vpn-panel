@@ -2,7 +2,7 @@
 import math, sys, threading, time, secrets
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import sync_playwright, expect
 from src import monitor, panel
 
 
@@ -43,8 +43,18 @@ def main():
             page.screenshot(path=sys.argv[1], full_page=True)
         page.click('#week');page.click('#monthView');page.click('#real')
         page.locator('#ips .ip').first.click();page.wait_for_selector('#ipdata table');assert 'docs.example.org' in page.inner_text('#ipdata')
-        page.click('#closeDetail');page.click('[data-tab=history]');page.fill('#find','example.org');assert page.locator('#visits tbody tr').count()==3
+        page.click('#closeDetail');page.click('[data-tab=history]');page.fill('#find','example.org')
+        rows=page.locator('#visits tbody tr')
+        expect(rows).to_have_count(3)
+        page.fill('#find','198.51.100.86');expect(rows).to_have_count(1)
+        page.fill('#find','unmatched');expect(rows).to_have_count(0)
+        page.fill('#find','DOCS.EXAMPLE.ORG');expect(rows).to_have_count(3)
         page.click('[data-tab=manage]');assert page.is_disabled('[data-action=uninstall]')
+        assert page.is_disabled('#stopVpn') and page.is_disabled('#restartVpn')
+        for active,paused,text in [(True,False,'暂停 VPN'),(False,True,'继续 VPN'),(False,False,'启动 VPN')]:
+            app.store.info.update(active=active,paused=paused,stopped=not(active or paused))
+            page.evaluate('refresh()')
+            expect(page.locator('#switchVpn')).to_have_text(text)
         page.set_viewport_size({'width':390,'height':844})
         for t in ('manage','history','overview'):
             page.click('[data-tab='+t+']');assert page.evaluate('document.body.scrollWidth <= innerWidth'),t

@@ -1,10 +1,11 @@
 """回归测试使用内存数据库和替身，绝不对真实 VPN 调用安装、卸载或停止。"""
 import hashlib, http.client, json, os, subprocess, sys, threading, time, unittest
 from pathlib import Path, PurePosixPath
-from unittest.mock import patch, Mock
+from unittest.mock import patch, Mock, call
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import deploy
-from src import monitor as m, panel, service as s
+from src import monitor as m, panel, service as s, accounts
+from windows import launcher
 
 
 class Stats(unittest.TestCase):
@@ -45,27 +46,117 @@ class Lifecycle(unittest.TestCase):
     def test_pause_restart_resume(self):
         state={'active':True,'paused':False}
         def ctl(action,*args,**kw):
+            if action=='is-active': return
             self.assertIn(action,('start','stop'))
             state['active']=action=='start'
         with patch.object(s,'installed',return_value=True),patch.object(s,'PAUSE') as marker,patch.object(s,'atomic',side_effect=lambda *a:state.update(paused=True)),patch.object(s,'status',side_effect=lambda:{'ActiveState':'active' if state['active'] else 'inactive'}),patch.object(s,'ctl',side_effect=ctl) as calls,patch.object(s,'execute_script') as scripts:
             marker.exists.side_effect=lambda:state['paused']
             marker.unlink.side_effect=lambda **kw:state.update(paused=False)
             s.set_paused(True)
-            s.boot()
+            s.start_if_enabled()
             self.assertEqual(state,dict(active=False,paused=True))
             self.assertEqual(calls.call_count,1)
             s.set_paused(False)
             self.assertEqual(state,dict(active=True,paused=False))
             state.update(active=False)
-            s.boot()
+            s.start_if_enabled()
             self.assertTrue(state['active'])
             scripts.assert_not_called()
     def test_binding(self):
-        self.assertIn('BindsTo=vpn-panel.service\nAfter=vpn-panel.service',s.DROP_TEXT)
+        for dependency in ('BindsTo=', 'Requires=', 'PartOf=', 'After=vpn-panel.service'):
+            self.assertNotIn(dependency,s.DROP_TEXT)
+        self.assertIn('ConditionPathExists=!'+str(s.STOP),s.DROP_TEXT)
+        self.assertIn('ConditionPathExists=!'+str(s.PROJECT_STOP),s.DROP_TEXT)
+        panel_source=(s.ROOT/'src/panel.py').read_text('utf8')
+        self.assertNotIn('svc.boot()',panel_source)
+        self.assertNotIn('svc.start_if_enabled()',panel_source)
         self.assertIn('ConditionPathExists=!'+str(s.PAUSE),s.DROP_TEXT)
         unit=deploy.unit(PurePosixPath('/opt/panel copy'))
         self.assertNotIn('uninstall',unit+s.DROP_TEXT)
         self.assertIn('"/opt/panel copy/src/panel.py"',unit)
+    def test_client_routes(self):
+        ip='192.0.2.47'
+        source=s.verify_script('install').read_text('utf8').split("'\n",1)[1].rsplit('\nPY',1)[0]
+        ns={'__name__':'test'}
+        with patch.dict(os.environ,SERVER_IP=ip):
+            exec(compile(source,'install.sh','exec'),ns)
+        server,cfg=ns['build']('client-id','not-a-real-private-key','public','01234567')
+        routes=[f'IP-CIDR,{ip}/32,DIRECT,no-resolve','IP-CIDR,127.0.0.0/8,DIRECT,no-resolve','MATCH,PROXY']
+        self.assertEqual(cfg['rules'],routes)
+        self.assertEqual(cfg['tun'],{'route-exclude-address':[ip+'/32']})
+        legacy=dict(cfg,rules=['MATCH,PROXY']);legacy.pop('tun')
+        with patch.object(s,'installed',return_value=True),patch.object(s,'BASE') as base:
+            file=(base/'clash.yaml')
+            file.stat.return_value.st_size=1024
+            for original in (cfg,legacy):
+                file.read_bytes.side_effect=[json.dumps(original).encode(),json.dumps(server).encode()]
+                self.assertEqual(json.loads(s.client_file(ip)),cfg)
+            file.write_bytes.assert_not_called()
+            other=accounts.change(server,'add-user','guest')
+            file.read_bytes.side_effect=[json.dumps(legacy).encode(),json.dumps(other).encode()]
+            with patch.object(accounts,'read_config',return_value=other):
+                guest=json.loads(accounts.client(ip,'guest'))
+                self.assertNotEqual(guest['proxies'][0]['uuid'],'client-id')
+                self.assertEqual(guest['rules'],routes)
+                self.assertEqual(guest['tun'],cfg['tun'])
+            file.read_bytes.side_effect=[json.dumps(dict(cfg,mode='global')).encode(),json.dumps(server).encode()]
+            with self.assertRaises(ValueError): s.client_file(ip)
+
+    def test_direct_ssh(self):
+        for opt in ('ProxyCommand=none','ProxyJump=none','ControlPath=none','StrictHostKeyChecking=yes'):
+            self.assertIn(opt,launcher.SSH)
+
+    def test_reload_order_and_pid(self):
+        with patch.object(s,'ctl',return_value='') as ctl, patch.object(s,'status') as status, patch.object(s,'PROJECT_STOP') as marker:
+            marker.exists.return_value=False
+            status.return_value={'MainPID':'123','ActiveState':'active'}
+            deploy.reload_panel(True,True,'123')
+            self.assertEqual(ctl.call_args_list,[call('daemon-reload'),
+                call('show',s.UNIT,'-p','BindsTo,Requires,PartOf','--value'),call('enable',s.PANEL),
+                call('restart',s.PANEL,timeout=150),call('is-active','--quiet',s.PANEL)])
+            with self.assertRaisesRegex(RuntimeError,'进程发生变化'):
+                deploy.reload_panel(True,True,'999')
+            ctl.reset_mock();ctl.return_value=s.PANEL
+            with self.assertRaisesRegex(RuntimeError,'面板依赖'):
+                deploy.reload_panel(True,True,'123')
+            self.assertFalse(any(c.args[0] in ('start','stop','restart') for c in ctl.call_args_list))
+
+    def test_no_autostart_when_project_stopped(self):
+        with patch.object(s,'PROJECT_STOP') as marker,patch.object(s,'ctl',return_value='') as ctl:
+            marker.exists.return_value=True
+            s.start_if_enabled()
+            ctl.assert_not_called()
+            deploy.reload_panel(True,True,None)
+            self.assertEqual([c.args[0] for c in ctl.call_args_list],['daemon-reload','show','enable'])
+
+    def test_whole_project(self):
+        with (patch.object(deploy.sys,'platform','linux'),patch.object(deploy.os,'geteuid',create=True,return_value=0),
+              patch.object(deploy,'UNIT_FILE') as unit,patch.object(s,'DROP') as drop,
+              patch.object(s,'STATE') as state,patch.object(s,'PROJECT_STOP') as marker,
+              patch.object(s,'STOP') as stop,patch.object(s,'PAUSE') as pause,
+              patch.object(s,'atomic') as atomic,patch.object(s,'ctl') as ctl,
+              patch.object(s,'installed',return_value=True),patch.object(s,'status',return_value={'ActiveState':'inactive'})):
+            for p in (unit,drop,state):p.is_symlink.return_value=False
+            state.stat.return_value=Mock(st_uid=0,st_mode=0o700)
+            unit.read_text.return_value=deploy.unit(s.ROOT);drop.read_text.return_value=s.DROP_TEXT
+            self.assertIn('ConditionPathExists=!'+str(marker),unit.read_text())
+            marker.exists.return_value=False
+            deploy.project('stop')
+            atomic.assert_called_once_with(marker,b'stopped\n')
+            self.assertEqual(ctl.call_args_list,[call('stop',s.PANEL,timeout=100),call('stop',s.UNIT,timeout=100)])
+            for paused,stopped in ((True,False),(False,True),(False,False)):
+                pause.exists.return_value=paused;stop.exists.return_value=stopped
+                ctl.reset_mock();deploy.project('start')
+                self.assertEqual(ctl.call_args_list[:2],[call('start',s.PANEL,timeout=100),call('is-active','--quiet',s.PANEL)])
+                self.assertEqual(call('start',s.UNIT,timeout=100) in ctl.call_args_list,not(paused or stopped))
+            pause.unlink.assert_not_called();stop.unlink.assert_not_called()
+
+    def test_direct_shell_without_password(self):
+        with patch.object(s,'ROOT') as root,patch.object(subprocess,'call',return_value=0) as shell:
+            (root/'.env').read_text.return_value='SERVER_IP=192.0.2.44'
+            self.assertEqual(launcher.direct_shell(),0)
+            shell.assert_called_once_with(launcher.SSH+['-o','ClearAllForwardings=yes','192.0.2.44'])
+
     def test_manifest(self):
         for key in s.HASHES:
             path=s.verify_script(key)

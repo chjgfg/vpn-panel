@@ -47,7 +47,9 @@ def build(identity, private, public, short):
     client = {'mixed-port': 7897, 'allow-lan': False, 'bind-address': '127.0.0.1',
         'mode': 'rule', 'log-level': 'warning', 'proxies': [node],
         'proxy-groups': [{'name': 'PROXY', 'type': 'select', 'proxies': ['SG-selfhost']}],
-        'rules': ['MATCH,PROXY']}
+        'tun': {'route-exclude-address': [SERVER_IP + '/32']},
+        'rules': [f'IP-CIDR,{SERVER_IP}/32,DIRECT,no-resolve',
+                  'IP-CIDR,127.0.0.0/8,DIRECT,no-resolve', 'MATCH,PROXY']}
     assert node['reality-opts']['support-x25519mlkem768'] is True
     assert json.loads(json.dumps(client)) == client
     assert private not in json.dumps(client)

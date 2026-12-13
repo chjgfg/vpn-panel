@@ -14,15 +14,22 @@
 
 ## 日常入口
 
-Windows 双击 `windows/Open-Panel.cmd`。它读取当前目录 `.env`，通过已有的 OpenSSH 主机配置建立回环转发，等页面可用后打开浏览器。登录使用 `PANEL_PASSWORD` 的值。保留终端窗口即可继续访问。关浏览器或关本地隧道不改变云端状态。默认管理地址为 `http://127.0.0.1:18761/`。不需要在云端放行管理端口。
+**应急 SSH**　双击 `windows/Open-SSH.cmd` 直接连接 `.env` 的 `SERVER_IP`。只需要有效的服务器地址、已有的 OpenSSH 密钥和可信主机记录，不依赖管理网页、面板密码或 VPN 进程。启动器禁用 SSH 跳板、代理命令和共享连接，连接超时为 25 秒，配置 2 次连接尝试。系统路由或网络中断仍会影响直连。
+
+**Clash**　新安装及面板下载的 `clash.yaml` 在规则模式下先直连服务器 IPv4 和本地回环地址，其余再走代理。TUN 配置增加服务器 `/32` 排除项，未主动开启 TUN。使用客户端合并配置时请检查最终生效的规则和路由排除项。全局模式或其他订阅可能覆盖这些设置。旧版节点重新下载时只升级导出副本，已经导入 Windows 的旧配置不会自动更新。
+
+**管理网页**　Windows 双击 `windows/Open-Panel.cmd`。它读取当前目录 `.env`，通过已有的 OpenSSH 主机配置建立回环转发，等页面可用后打开浏览器。登录使用 `PANEL_PASSWORD` 的值。保留终端窗口即可继续访问。关浏览器或关本地隧道不改变云端状态。默认管理地址为 `http://127.0.0.1:18761/`。不需要在云端放行管理端口。
 
 | 操作 | 实际效果 |
 |---|---|
 | 页面暂停 | 写入持久暂停标记，然后停止 `my-vpn.service`。保留所有节点密钥。 |
 | 页面继续 | 移除暂停标记并启动原服务。建立新连接时仍用原有客户端配置。 |
-| 停止云端面板 | systemd 通过 `BindsTo` 和 `After` 停止 VPN。没有卸载钩子。 |
-| 启动云端面板 | 恢复已安装且未标记暂停的代理。已卸载的服务不会被自动安装。 |
-| 手动卸载 | 先暂停，页面显示删除清单。须重新输入密码和确认文字。脚本再次检查清单、服务链接和终端确认。 |
+| 页面停止 / 启动 | 停止会写入独立标记并保留密钥。启动可清除停止标记。暂停后请点继续。 |
+| 页面重启 VPN | 只重启运行中的 VPN，会短暂断开客户端。 |
+| 单独启停或重启面板 | 只改变面板，VPN 由自己的 systemd 单元管理。面板异常退出后 5 秒尝试重启。 |
+| 停止整个项目 | 在 Ubuntu 项目根目录执行 `python3 -B deploy.py stop`，同时停面板和 VPN，跨重启保留，不卸载。 |
+| 启动整个项目 | 执行 `python3 -B deploy.py start`，恢复面板和未单独暂停或停止的 VPN。未安装时只启面板。 |
+| 手动卸载 | 先暂停或停止，再核对清单、密码和确认文字。不会自动卸载。 |
 | 安装 | 仅未安装时允许。调用项目内脚本下载已固定校验值的 Xray 并生成全新密钥。在服务管理页重新输入面板密码下载 `clash.yaml`，旧配置会失效。 |
 
 ## 位置与配置
@@ -43,9 +50,9 @@ Windows 双击 `windows/Open-Panel.cmd`。它读取当前目录 `.env`，通过�
 
 首次从 Windows 自动安装面板可执行 `python -B -X utf8 -u windows/launcher.py deploy`。只在服务器 `/root/vpn-panel` 不存在时上传允许列表中的文件。已有部署直接双击入口。SSH 主机密钥必须已在本机确认。不要在不可信机器上复制真实 `.env`。
 
-手工部署或移动项目时，选 root 控制且其他用户不能写入的永久目录，避开代理运行目录和私有临时目录。带上隐藏的 `.env`。在新目录运行 `python3 -B deploy.py check`，再执行 `python3 -B deploy.py apply`。更换服务路径会短暂中断代理。首次接入已有运行节点无需重装。两份脚本依赖 Linux ARM64、root、Python 3.10+、systemd、iproute2、util-linux 和 Bash。同一台机器仅管理一份 `my-vpn.service`。
+手工部署或移动项目时，选 root 控制且其他用户不能写入的永久目录，避开代理运行目录和私有临时目录。带上隐藏的 `.env`。在新目录运行 `python3 -B deploy.py check`，再执行 `python3 -B deploy.py apply`。升级时先解除旧的强依赖再重启面板，检查运行中的 VPN 主进程号是否变化。首次接入已有运行节点无需重装。两份脚本依赖 Linux ARM64、root、Python 3.10+、systemd、iproute2、util-linux 和 Bash。同一台机器仅管理一份 `my-vpn.service`。
 
-云端停止和启动分别使用 `systemctl stop vpn-panel.service` 和 `systemctl start vpn-panel.service`。需要撤回面板接管时，执行 `python3 -B deploy.py rollback <首次部署输出的 BACKUP 绝对路径>`，恢复原联动和当时的运行状态。回滚不会删除项目，也不会恢复已被手动卸载的 VPN。控制台不可用时使用云端 SSH 终端操作。
+只操作云端面板时分别使用 `systemctl stop vpn-panel.service` 和 `systemctl start vpn-panel.service`。之前若执行过整项目停止，请用 `python3 -B deploy.py start` 恢复。需要撤回面板接管时，执行 `python3 -B deploy.py rollback <首次部署输出的 BACKUP 绝对路径>`，恢复原服务配置和当时的运行状态。主动回滚旧绑定可能中断代理，需配套恢复对应版本代码。回滚不会删除项目，也不会恢复已被手动卸载的 VPN。控制台不可用时使用云端 SSH 终端操作。
 
 ## 验证入口
 

@@ -10,16 +10,16 @@ PANEL = 'vpn-panel.service'
 DROP = Path('/etc/systemd/system') / (UNIT + '.d') / '90-vpn-panel.conf'
 PAUSE = STATE / 'paused'
 STOP = STATE / 'stopped'
+PROJECT_STOP = STATE / 'project-stopped'
 FILES = {'config.json', 'INSTALL.json', 'clash.yaml', 'xray', UNIT}
 DROP_TEXT = f'''# vpn-panel managed v1
 [Unit]
-BindsTo={PANEL}
-After={PANEL}
+ConditionPathExists=!{PROJECT_STOP}
 ConditionPathExists=!{PAUSE}
 ConditionPathExists=!{STOP}
 '''
 HASHES = {
-    'install':'53816ab7ff7f9ede9e7f43469e24ecd0e75766a5d5d25b38d2caaa032e2ca3ea',
+    'install':'399c0b20428acf7d358c134601fcfc122f134624bf9b55f4f90d4607ff8823cc',
     'uninstall':'9f9994c3650209f4dddf7a364da5b29f732fd2a983e843772b888b317913d94b',
 }
 
@@ -93,9 +93,13 @@ def status():
     return s
 
 
-def boot():
-    if installed() and not PAUSE.exists() and not STOP.exists() and status()['ActiveState'] != 'active':
-        ctl('start', '--no-block', UNIT)
+def start_if_enabled():
+    # 仅供显式启动整个项目使用。面板重启不应改变 VPN 的运行状态。
+    if any(p.exists() for p in (PROJECT_STOP, PAUSE, STOP)) or not installed():
+        return
+    if status()['ActiveState'] != 'active':
+        ctl('start', UNIT, timeout=100)
+        ctl('is-active', '--quiet', UNIT)
 
 
 def control(action):
@@ -144,6 +148,8 @@ def set_paused(pause):
             atomic(PAUSE, b'paused\n')
             raise
     if (status()['ActiveState'] == 'active') == pause:
+        if not pause:
+            atomic(PAUSE,b'paused\n')
         raise RuntimeError('服务状态未达到预期')
 
 
@@ -220,7 +226,14 @@ def client_file(server_ip):
     server = json.loads((BASE / 'config.json').read_bytes())
     inbound = server['inbounds'][0]
     reality = inbound['streamSettings']['realitySettings']
-    if set(cfg) != {'mixed-port','allow-lan','bind-address','mode','log-level','proxies','proxy-groups','rules'} or len(cfg['proxies']) != 1:
+    expected = {'mixed-port','allow-lan','bind-address','mode','log-level','proxies','proxy-groups','rules'}
+    routes = [f'IP-CIDR,{server_ip}/32,DIRECT,no-resolve',
+              'IP-CIDR,127.0.0.0/8,DIRECT,no-resolve', 'MATCH,PROXY']
+    tun = {'route-exclude-address': [server_ip + '/32']}
+    legacy = set(cfg) == expected and cfg['rules'] == ['MATCH,PROXY']
+    current = set(cfg) == expected | {'tun'} and cfg['rules'] == routes and cfg['tun'] == tun
+    if (not (legacy or current) or len(cfg['proxies']) != 1 or cfg['mode'] != 'rule'
+            or cfg['bind-address'] != '127.0.0.1'):
         raise ValueError('客户端配置不属于本安装器')
     node = cfg['proxies'][0]
     options = node['reality-opts']
@@ -230,4 +243,7 @@ def client_file(server_ip):
             options.get('support-x25519mlkem768') is not True or not options.get('public-key') or
             reality['privateKey'] in json.dumps(cfg,ensure_ascii=False) or cfg['allow-lan'] is not False):
         raise ValueError('客户端与当前服务器不匹配')
+    if legacy:
+        # 只升级下载副本，不改磁盘上的旧配置、账号或密钥。
+        return json.dumps(dict(cfg, rules=routes, tun=tun), indent=2).encode()
     return raw

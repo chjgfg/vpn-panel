@@ -195,7 +195,7 @@ def main():
         raise SystemExit('请通过 python3 -B deploy.py apply 注册并启动面板')
     config=svc.settings()
     if svc.DROP.read_text()!=svc.DROP_TEXT:
-        raise SystemExit('服务联动配置不一致，请重新部署')
+        raise SystemExit('VPN 启动条件不一致，请重新部署')
     store=monitor.Store(svc.STATE / 'traffic.sqlite')
     http=server(App(config,store),int(config['PANEL_PORT']))
     for task in (monitor.collect,monitor.follow):
@@ -204,7 +204,6 @@ def main():
         people=accounts.describe(accounts.read_config())
         if any(r['up'] or r['down'] for r in people) or accounts.QOS_CAP.exists():
             accounts.apply_rules(people)
-    svc.boot()
     with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as notify:
         address=os.environ['NOTIFY_SOCKET']
         notify.connect('\0'+address[1:] if address.startswith('@') else address)

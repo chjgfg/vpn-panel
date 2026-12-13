@@ -43,13 +43,38 @@ window.addEventListener('resize',plot);
 function renderIPs(){const q=$('search').value.trim().toLowerCase();let live=new Map();for(const r of state.live)live.set(r.ip,(live.get(r.ip)||0)+1);
  const list=state.ips.filter(r=>r[0].includes(q)).sort((a,b)=>(live.get(b[0])||0)-(live.get(a[0])||0));$('ipcount').textContent='· '+list.length;
  display(table(['来源 IP','状态','在线连接','今日流量','累计上传','累计下载','最后出现',''],list.map(([ip,u,d,n,f,t,today])=>[ipLink(ip),badge(live.has(ip)?'在线':'离线',live.has(ip)),live.get(ip)||0,size(today),size(u),size(d),clock(t),`<button class="ip" data-ip="${esc(ip)}">详情 ›</button>`]),q?'没有匹配的 IP':'等待客户端连接，采样后将在这里显示来源 IP'),'ips')}
-function renderHistory(){const q=$('find').value.trim().toLowerCase();display(table(['时间','来源 IP','协议','目标域名或 IP','端口'],state.visits.filter(x=>(x[1]+x[3]).includes(q)).map(([ts,ip,p,h,t])=>[clock(ts),ipLink(ip),esc(p.toUpperCase()),esc(h),t]),state.info.logging?'等待新的访问记录':'尚未开启访问记录，之前的访问无法补录'),'visits')}
-$('search').oninput=renderIPs;$('find').oninput=renderHistory;
+let historySeq=0, historyTimer, historyPage=1, historyPending=false;
+async function renderHistory(){
+ if(!csrf || tab!=='history' || historyPending)return;
+ const seq=++historySeq, q=$('find').value.trim();
+ historyPending=true;
+ try{
+  const result=await api('search',{q,page:historyPage});
+  if(seq!==historySeq||!state||tab!=='history')return;
+  historyPage=result.page;
+  const pages=Math.max(1,Math.ceil(result.total/result.size));
+  $('pageCount').textContent=`共 ${result.total} 条 · ${historyPage} / ${pages} 页`;
+  $('prevPage').disabled=historyPage<=1;$('nextPage').disabled=historyPage>=pages;
+  const rows=result.rows.map(([ts,user,ip,proto,host,port,url])=>[clock(ts),ip?ipLink(ip):'—',esc(proto.toUpperCase()),esc(host),port]);
+  display(table(['时间','来源 IP','协议','目标域名或 IP','端口'],rows,q?'没有匹配的访问记录':state.info.logging?'等待新的访问记录':'尚未开启访问记录，之前的访问无法补录'),'visits');
+ }catch(e){if(seq===historySeq&&state)toast(e.message)}
+ finally{if(seq===historySeq)historyPending=false}
+}
+function queryPage(page,delay=0){
+ ++historySeq;historyPage=page;historyPending=true;clearTimeout(historyTimer);
+ historyTimer=setTimeout(()=>{historyPending=false;renderHistory()},delay);
+}
+$('search').oninput=renderIPs;$('find').oninput=()=>queryPage(1,250);
+$('prevPage').onclick=()=>queryPage(Math.max(1,historyPage-1));
+$('nextPage').onclick=()=>queryPage(historyPage+1);
 function render(){const s=state,i=s.info,locked=!!(s.busy||s.error||s.preview);
  $('server').textContent=`${s.server}  /  TCP 443`;
  let msg=[s.preview?'演示数据 · 所有服务操作已锁定':'',s.error,s.journal,s.busy?`正在执行「${s.busy}」…`:''].filter(Boolean).join('　');$('notice').textContent=msg;$('notice').hidden=!msg;
  $('status').innerHTML=badge(s.error?'状态未知':i.active?'运行中':!i.present?'未安装':i.paused?'已暂停':i.state==='failed'?'运行失败':'已停止',i.active&&!s.error);
- for(const b of [$('toggle'),$('switchVpn')]){b.textContent=i.active?'暂停 VPN':'继续 VPN';b.disabled=locked||!i.present;b.onclick=()=>confirmAction(i.active?'pause':'resume')}
+ const primary=i.active?'pause':i.paused?'resume':'start';
+ for(const b of [$('toggle'),$('switchVpn')]){b.textContent=actions[primary][0];b.disabled=locked||!i.present;b.onclick=()=>confirmAction(primary)}
+ $('stopVpn').disabled=locked||!i.present||!!i.stopped;
+ $('restartVpn').disabled=locked||!i.active;
  const sum=p=>s.days.reduce((n,[d,u,v])=>n+(d.startsWith(p)?u+v:0),0);
  $('today').innerHTML=metric(sum(s.today));$('month').innerHTML=metric(sum(s.today.slice(0,7)));$('online').textContent=new Set(s.live.map(r=>r.ip)).size;$('connections').textContent=s.live.length;$('total').textContent=`已记录 ${s.ips.length} 个来源 IP`;
  $('sync').textContent=`最近采样 ${clock(s.last)} · 北京时间`;
@@ -59,7 +84,7 @@ function render(){const s=state,i=s.info,locked=!!(s.busy||s.error||s.preview);
  $('details').textContent=`my-vpn.service　·　内存 ${size(Number(i.memory)||0)}　·　上次启动 ${i.since||'—'}`;
  for(const b of all('.logging')){b.textContent=i.logging?'关闭记录':'开启记录';b.disabled=locked||!i.present;b.onclick=()=>confirmAction(i.logging?'log-off':'log-on')}
  $('download').disabled=locked||!i.present;$('download').onclick=()=>confirmAction('download');
- for(const b of all('[data-action]')){b.disabled=locked||(b.dataset.action==='install'?i.present:!i.present||!i.paused||i.active||i.state!=='inactive');b.onclick=()=>confirmAction(b.dataset.action)}
+ for(const b of all('[data-action]')){b.disabled=locked||(b.dataset.action==='install'?i.present:!i.present||!(i.paused||i.stopped)||i.active||i.state!=='inactive');b.onclick=()=>confirmAction(b.dataset.action)}
  display(table(['时间','操作','结果'],s.audit.map(([t,a,r])=>[clock(t),esc(a),esc(r)]),'暂无服务操作'),'audit');
 }
 async function detail(ip){const d=await api('ip?ip='+encodeURIComponent(ip));if(ip!==selected)return;
@@ -69,8 +94,14 @@ async function detail(ip){const d=await api('ip?ip='+encodeURIComponent(ip));if(
 }
 document.addEventListener('click',e=>{const ip=e.target.closest('[data-ip]')?.dataset.ip;if(ip){selected=ip;detail(ip).catch(e=>toast(e.message))}});
 $('closeDetail').onclick=()=>$('detail').close();$('detail').onclose=()=>{selected=''};
-const actions={download:['下载 clash.yaml','将核对当前服务的地址、用户标识和兼容选项。文件含有连接凭据，请妥善保管。'],pause:['暂停 VPN','所有客户端将断开，配置和密钥会保留。面板重启后仍保持暂停，点击继续即可恢复。'],resume:['继续 VPN','恢复原有服务和密钥，客户端可以重新连接。'],install:['安装 VPN','将在服务器上执行 scripts/install.sh，下载并校验 Xray，生成一套新的客户端配置。'],uninstall:['卸载 VPN','将执行 scripts/uninstall.sh，删除以下服务链接和运行目录，包括密钥。旧客户端配置将失效。面板、统计库、历史备份和项目脚本会保留。'], 'log-on':['开启访问记录','会备份服务配置并短暂重启运行中的 VPN。来源 IP、目标域名或 IP、端口和时间会进入系统日志和面板，仅在获得使用者同意后开启。'], 'log-off':['关闭访问记录','会备份配置并短暂重启运行中的 VPN。面板已有记录按保留期到期，系统日志按服务器策略保留。']};
-function confirmAction(a){choice=a;const del=a==='uninstall',auth=!['pause','resume'].includes(a);$('actionTitle').textContent=actions[a][0];$('explain').textContent=actions[a][1];$('files').hidden=!del;$('files').textContent='/root/my-vpn/\n  INSTALL.json   config.json   clash.yaml\n  xray   my-vpn.service\n/etc/systemd/system/my-vpn.service\n/etc/systemd/system/multi-user.target.wants/my-vpn.service';$('confirmLabel').hidden=!del;$('phrase').required=del;$('recheck').hidden=!auth;$('again').required=auth;$('actionError').textContent='';$('commit').classList.toggle('danger',del);$('commit').textContent='确认'+actions[a][0];$('confirm').showModal()}
+$('stopVpn').onclick=()=>confirmAction('stop');
+$('restartVpn').onclick=()=>confirmAction('restart');
+const actions={
+ start:['启动 VPN','使用现有配置启动 VPN，保留当前面板及 SSH 连接。'],
+ stop:['停止 VPN','断开所有 VPN 客户端，保留密钥及管理面板。重启服务器后仍保持停止，点击启动即可恢复。'],
+ restart:['重启 VPN','所有 VPN 客户端将短暂断开。管理面板保持运行。'],
+ download:['下载 clash.yaml','将核对当前服务的地址、用户标识和兼容选项。文件含有连接凭据，请妥善保管。'],pause:['暂停 VPN','所有客户端将断开，配置和密钥会保留。面板重启后仍保持暂停，点击继续即可恢复。'],resume:['继续 VPN','恢复原有服务和密钥，客户端可以重新连接。'],install:['安装 VPN','将在服务器上执行 scripts/install.sh，下载并校验 Xray，生成一套新的客户端配置。'],uninstall:['卸载 VPN','将执行 scripts/uninstall.sh，删除以下服务链接和运行目录，包括密钥。旧客户端配置将失效。面板、统计库、历史备份和项目脚本会保留。'], 'log-on':['开启访问记录','会备份服务配置并短暂重启运行中的 VPN。来源 IP、目标域名或 IP、端口和时间会进入系统日志和面板，仅在获得使用者同意后开启。'], 'log-off':['关闭访问记录','会备份配置并短暂重启运行中的 VPN。面板已有记录按保留期到期，系统日志按服务器策略保留。']};
+function confirmAction(a){choice=a;const del=a==='uninstall',auth=!['start','stop','restart','pause','resume'].includes(a);$('actionTitle').textContent=actions[a][0];$('explain').textContent=actions[a][1];$('files').hidden=!del;$('files').textContent='/root/my-vpn/\n  INSTALL.json   config.json   clash.yaml\n  xray   my-vpn.service\n/etc/systemd/system/my-vpn.service\n/etc/systemd/system/multi-user.target.wants/my-vpn.service';$('confirmLabel').hidden=!del;$('phrase').required=del;$('recheck').hidden=!auth;$('again').required=auth;$('actionError').textContent='';$('commit').classList.toggle('danger',del);$('commit').textContent='确认'+actions[a][0];$('confirm').showModal()}
 $('cancel').onclick=()=>$('confirm').close();$('confirm').onclose=()=>$('actionForm').reset();
 $('actionForm').onsubmit=async e=>{e.preventDefault();$('commit').disabled=true;try{
  if(choice==='download'){

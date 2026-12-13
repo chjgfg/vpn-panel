@@ -1,5 +1,5 @@
 """Windows 入口。只上传允许清单中的文件，不覆盖服务器既有项目。"""
-import base64, subprocess, sys, time, webbrowser
+import base64, ipaddress, subprocess, sys, time, webbrowser
 from urllib.request import build_opener, ProxyHandler
 from pathlib import Path
 
@@ -8,12 +8,27 @@ from src import service as svc
 
 FILES=['src/__init__.py','src/accounts.py','src/history.py','src/service.py','deploy.py','src/panel.py','src/monitor.py','scripts/install.sh','scripts/uninstall.sh',
        'static/style.css','static/app.js','static/index.html','.env','.env.example','README.md','.gitignore','.gitattributes',
-       'windows/launcher.py','windows/Open-Panel.cmd','tests/test_panel.py','tests/browser.py']
+       'windows/launcher.py','windows/Open-Panel.cmd','windows/Open-SSH.cmd','tests/test_panel.py','tests/browser.py']
 SSH=['ssh','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','UpdateHostKeys=no',
-     '-o','ConnectTimeout=9','-o','ServerAliveInterval=25','-o','ServerAliveCountMax=3']
+     '-o','ProxyCommand=none','-o','ProxyJump=none','-o','ControlMaster=no','-o','ControlPath=none',
+     '-o','ConnectTimeout=25','-o','ConnectionAttempts=2','-o','ServerAliveInterval=25','-o','ServerAliveCountMax=3']
 
 
-def command(code, timeout=40):
+def direct_shell():
+    # 管理入口无需面板或 VPN 在线，也不需要面板密码。
+    lines=(svc.ROOT/'.env').read_text(encoding='utf-8-sig').splitlines()
+    addresses=[]
+    for line in lines:
+        key,sep,value=line.partition('=')
+        if sep and key.strip()=='SERVER_IP':
+            addresses.append(value.strip())
+    if len(addresses)!=1:
+        raise SystemExit('请在 .env 配置唯一的 SERVER_IP')
+    host=str(ipaddress.IPv4Address(addresses[0]))
+    return subprocess.call(SSH+['-o','ClearAllForwardings=yes',host])
+
+
+def command(code, timeout=90):
     cfg=svc.settings()
     r=subprocess.run(SSH+[cfg['SERVER_IP'],'python3 -B -u -'],input=code.encode(),stdout=subprocess.PIPE,
                      stderr=subprocess.PIPE,timeout=timeout)
@@ -55,7 +70,7 @@ def connect(open_page=True):
     url=f'http://127.0.0.1:{port}/'
     proc=subprocess.Popen(SSH+['-o','ExitOnForwardFailure=yes','-N','-L',f'127.0.0.1:{port}:127.0.0.1:{port}',cfg['SERVER_IP']])
     try:
-        for _ in range(65):
+        for _ in range(220):
             if proc.poll() is not None:
                 raise SystemExit('SSH 未连接。请检查网络或本地端口是否已被使用。')
             time.sleep(.3)
@@ -83,7 +98,9 @@ if __name__=='__main__':
         connect()
     elif mode==['open']:
         connect()
+    elif mode==['ssh']:
+        raise SystemExit(direct_shell())
     elif mode==['check']:
         command("import subprocess;subprocess.run(['python3','-B','/root/vpn-panel/deploy.py','check'],check=True)")
     else:
-        raise SystemExit('python -B windows/launcher.py deploy | open | check')
+        raise SystemExit('python -B windows/launcher.py deploy | open | ssh | check')
