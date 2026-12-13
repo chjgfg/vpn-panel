@@ -180,9 +180,20 @@ class Lifecycle(unittest.TestCase):
             cfg=s.settings()
             self.assertEqual(cfg['PANEL_PREFIX'],'test-panel01234567')
             self.assertEqual(launcher.panel_url(cfg),'http://127.0.0.1:18761/test-panel01234567/')
-            env.read_text.return_value=base.replace('a'*30,'short')+'PANEL_PREFIX=test-panel01234567'
-            with self.assertRaisesRegex(ValueError,'PANEL_PASSWORD'): s.settings()
-            self.assertNotIn('PANEL_PASSWORD',s.settings(connection_only=True))
+
+    def test_custom_panel_password(self):
+        with patch.object(s,'ROOT') as root:
+            env=root/'.env'
+            env.is_symlink.return_value=False
+            env.stat.return_value=Mock(st_uid=0,st_mode=0o600)
+            base='SERVER_IP=192.0.2.7\nPANEL_PORT=18761\nPANEL_PREFIX=test-panel\n'
+            for password in ('0','007123','数字 42.#=!?','字'*256):
+                env.read_text.return_value=base+'PANEL_PASSWORD='+password+'\n'
+                self.assertEqual(s.settings()['PANEL_PASSWORD'],password)
+            for line in ('','PANEL_PASSWORD=','PANEL_PASSWORD=   ','PANEL_PASSWORD=CHANGE_ME','PANEL_PASSWORD='+'a'*257):
+                env.read_text.return_value=base+line
+                with self.assertRaisesRegex(ValueError,'PANEL_PASSWORD'): s.settings()
+                self.assertNotIn('PANEL_PASSWORD',s.settings(connection_only=True))
 
     def test_direct_shell_without_password(self):
         with patch.object(s,'ROOT') as root,patch.object(subprocess,'call',return_value=0) as shell:
@@ -219,7 +230,7 @@ class Lifecycle(unittest.TestCase):
 
 class Http(unittest.TestCase):
     def setUp(self):
-        self.cfg={'PANEL_PREFIX':'test-panel01234567','PANEL_PASSWORD':'test_password_not_a_real_secret','SERVER_IP':'192.0.2.1'}
+        self.cfg={'PANEL_PREFIX':'test-panel01234567','PANEL_PASSWORD':'07.测#=!','SERVER_IP':'192.0.2.1'}
         self.app=panel.App(self.cfg,m.Store(':memory:'))
         self.server=panel.server(self.app,0)
         self.thread=threading.Thread(target=self.server.serve_forever,daemon=True)

@@ -16,7 +16,7 @@
 
 在 Ubuntu 项目根目录以 root 运行 `python3 main.py`。它先检查环境，再在当前终端提供 Web 面板。按 `Ctrl+C` 停止，重启时再执行同一条命令。使用 SSH 运行时请保留这个终端。面板不会注册为系统服务，不随开机启动，也不会自动重启。
 
-**访问路径**　项目根目录的 `.env` 要设置 `PANEL_PREFIX`，填单段字符串，允许 1 至 128 个英文字母、数字和连字符。建议使用 `openssl rand -hex 16` 生成独立随机值。示例配置中的 `CHANGE_ME` 必须更换。服务端 `PANEL_PASSWORD` 需要 24 至 128 位英文字母、数字、下划线或连字符。Windows 只打开隧道时不校验登录密码，上传项目时仍会检查完整配置。Windows 和 Ubuntu 两端的前缀和端口要一致，改动后重新启动面板并重开隧道。
+**访问路径**　项目根目录的 `.env` 要设置 `PANEL_PREFIX`，填单段字符串，允许 1 至 128 个英文字母、数字和连字符。建议使用 `openssl rand -hex 16` 生成独立随机值。示例配置中的 `CHANGE_ME` 必须更换。服务端 `PANEL_PASSWORD` 可自定义为 1 到 256 个字符，支持纯数字、中文和标点，保留前导零。直接写在等号后，首尾空白会被去掉，不能留空或使用示例值 `CHANGE_ME`。建议使用较长且独立的随机密码。Windows 只打开隧道时不校验登录密码，上传项目时仍会检查完整配置。Windows 和 Ubuntu 两端的前缀和端口要一致，改动后重新启动面板并重开隧道。
 
 管理地址格式为 `http://127.0.0.1:18761/<PANEL_PREFIX>/`。根路径和错误前缀返回 404。正确前缀缺少末尾斜杠时自动补齐。静态资源、登录、管理接口、下载和会话 Cookie 均使用该路径。前缀可能留在浏览器历史中，仍须使用登录密码和 SSH 隧道。
 
@@ -49,7 +49,7 @@ Rust panel 用 `systemd-run` 临时运行 Web 面板。手动运行和托管共�
 - `src/panel.py` 只监听本机，登录有效期 8 小时。固定 API 只接受预设动作。`static/` 存放无需构建的界面。
 - `src/service.py` 管理运行清单、受控脚本和备份。`scripts/` 两个脚本源自用户提供的 `vpn/2`。`install.sh` 将原先硬编码的 IP 改为从进程环境读取，面板只传入 `SERVER_IP` 和系统路径。`uninstall.sh` 与原件逐字节一致。更改脚本后须重新审核并同步 `src/service.py` 内的校验值。
 - `deploy.py` 只提供 `check` 和 `run`。仅在网页明确执行安装时，安装器才创建 VPN 自己的 `my-vpn.service` 和开机自启项。新版安装器把暂停和停止条件直接写入 VPN 单元，避免依赖面板进程。已有旧版部署的系统配置不会被自动修改。
-- `.env` 只保存 `SERVER_IP`、`PANEL_PORT`、`PANEL_PREFIX` 和高强度随机 `PANEL_PASSWORD`。不要把真实文件提交或发给他人。示例 `.env.example` 需更换地址与密码。Linux 上 `.env` 由 root 持有，权限 600。面板以 root 运行，适用于个人可信服务器，不能对外转发或公开到公网。
+- `.env` 只保存 `SERVER_IP`、`PANEL_PORT`、`PANEL_PREFIX` 和 `PANEL_PASSWORD`。不要把真实文件提交或发给他人。示例 `.env.example` 需更换地址与密码。Linux 上 `.env` 由 root 持有，权限 600。面板以 root 运行，适用于个人可信服务器，不能对外转发或公开到公网。
 - `/root/my-vpn` 由原安装器管理，保留运行文件、密钥和客户端配置。`/var/lib/vpn-panel` 独立保存 SQLite、暂停标记、服务设置备份和日志切换前的配置备份。同步或迁移代码不会复制这些敏感数据。卸载 VPN 不清除历史数据和含旧密钥的备份。
 
 ## 统计边界

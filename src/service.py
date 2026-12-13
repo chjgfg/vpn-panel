@@ -43,8 +43,11 @@ def settings(*,connection_only=False):
         raise ValueError('PANEL_PORT 必须在 1024 到 65535 之间')
     if connection_only:
         return {key:data[key] for key in ('SERVER_IP','PANEL_PORT','PANEL_PREFIX')}
-    if not re.fullmatch(r'[a-zA-Z0-9_-]{24,128}',data.get('PANEL_PASSWORD','')):
-        raise ValueError('PANEL_PASSWORD 需要 24 到 128 位，只能用英文字母、数字、下划线和连字符')
+    password = data.get('PANEL_PASSWORD', '')
+    if not password or password == 'CHANGE_ME':
+        raise ValueError('请设置非空的 PANEL_PASSWORD，并替换示例值 CHANGE_ME')
+    if len(password) > 256:
+        raise ValueError('PANEL_PASSWORD 最多支持 256 个字符')
     return data
 
 
