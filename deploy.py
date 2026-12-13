@@ -15,7 +15,7 @@ def check():
     if svc.ROOT==svc.BASE or svc.BASE in svc.ROOT.parents:
         raise SystemExit('项目不能放在 VPN 运行目录内')
     folders = [svc.ROOT / name for name in ('src', 'scripts', 'static')]
-    for file in [*folders, svc.ROOT / 'deploy.py', *(p for d in folders for p in d.iterdir())]:
+    for file in [*folders, svc.ROOT / 'main.py', svc.ROOT / 'deploy.py', *(p for d in folders for p in d.iterdir())]:
         if file.is_symlink() or file.stat().st_uid or file.stat().st_mode & 0o022:
             raise ValueError('项目文件权限不安全 '+file.name)
     cfg=svc.settings()

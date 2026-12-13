@@ -10,15 +10,21 @@
 | `windows/` | Windows 启动器和 SSH 转发工具 |
 | `tests/` | 后端测试与 Edge 页面测试 |
 
-根目录保留 `deploy.py`、`.env`、`.env.example`、项目说明和 Git 规则。
+根目录保留启动入口 `main.py`、环境检查和运行逻辑 `deploy.py`、`.env`、`.env.example`、项目说明和 Git 规则。
 
 ## 手动运行
 
-在 Ubuntu 项目根目录以 root 运行 `python3 -B -u deploy.py run`。它先检查环境，再在当前终端提供 Web 面板。按 `Ctrl+C` 停止，重启时再执行同一条命令。使用 SSH 运行时请保留这个终端。面板不会注册为系统服务，不随开机启动，也不会自动重启。
+在 Ubuntu 项目根目录以 root 运行 `python3 main.py`。它先检查环境，再在当前终端提供 Web 面板。按 `Ctrl+C` 停止，重启时再执行同一条命令。使用 SSH 运行时请保留这个终端。面板不会注册为系统服务，不随开机启动，也不会自动重启。
 
 **访问路径**　项目根目录的 `.env` 要设置 `PANEL_PREFIX`，填单段字符串，允许 1 至 128 个英文字母、数字和连字符。建议使用 `openssl rand -hex 16` 生成独立随机值。示例配置中的 `CHANGE_ME` 必须更换。服务端 `PANEL_PASSWORD` 需要 24 至 128 位英文字母、数字、下划线或连字符。Windows 只打开隧道时不校验登录密码，上传项目时仍会检查完整配置。Windows 和 Ubuntu 两端的前缀和端口要一致，改动后重新启动面板并重开隧道。
 
 管理地址格式为 `http://127.0.0.1:18761/<PANEL_PREFIX>/`。根路径和错误前缀返回 404。正确前缀缺少末尾斜杠时自动补齐。静态资源、登录、管理接口、下载和会话 Cookie 均使用该路径。前缀可能留在浏览器历史中，仍须使用登录密码和 SSH 隧道。
+
+## 交给 Rust panel 管理
+
+将项目放在 Rust panel 的 `dirs` 扫描目录下一级，刷新项目列表，选择 `python-main.py`，参数留空。无需额外配置 `panel-run.toml`。Linux 上默认执行 `python3 -u main.py`，有 `.venv` 时使用该环境的解释器。运行用户和环境要求与手动启动相同。
+
+Rust panel 用 `systemd-run` 临时运行 Web 面板。手动运行和托管共用 `deploy.py run` 的检查和前台流程，切换方式前请先停止原实例，避免端口冲突。停止 Web 面板会结束采样，保留 VPN 当前状态。
 
 ## 日常入口
 

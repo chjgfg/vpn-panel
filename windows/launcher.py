@@ -7,7 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src import service as svc
 
-FILES=['src/__init__.py','src/accounts.py','src/history.py','src/service.py','deploy.py','src/panel.py','src/monitor.py','scripts/install.sh','scripts/uninstall.sh',
+FILES=['src/__init__.py','src/accounts.py','src/history.py','src/service.py','main.py','deploy.py','src/panel.py','src/monitor.py','scripts/install.sh','scripts/uninstall.sh',
        'static/style.css','static/app.js','static/index.html','.env','.env.example','README.md','.gitignore','.gitattributes',
        'windows/launcher.py','windows/Open-Panel.cmd','windows/Open-SSH.cmd','tests/test_panel.py','tests/browser.py']
 SSH=['ssh','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','UpdateHostKeys=no',
@@ -104,7 +104,7 @@ if __name__=='__main__':
     mode=sys.argv[1:] or ['open']
     if mode==['deploy']:
         command(upload(),timeout=220)
-        print('已上传并检查。请在服务器项目目录运行 python3 -B -u deploy.py run')
+        print('已上传并检查。请在服务器项目目录运行 python3 main.py')
     elif mode==['open']:
         connect()
     elif mode==['ssh']:

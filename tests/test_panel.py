@@ -1,5 +1,5 @@
 """回归测试使用内存数据库和替身，绝不对真实 VPN 调用安装、卸载或停止。"""
-import http.client, json, os, signal, sqlite3, subprocess, sys, threading, unittest
+import http.client, json, os, runpy, signal, sqlite3, subprocess, sys, threading, unittest
 from pathlib import Path
 from unittest.mock import patch, Mock
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
@@ -60,7 +60,7 @@ class Lifecycle(unittest.TestCase):
             scripts.assert_not_called()
 
     def test_manual_only(self):
-        for name in ('deploy.py','src/panel.py','windows/launcher.py'):
+        for name in ('main.py','deploy.py','src/panel.py','windows/launcher.py'):
             source=(s.ROOT/name).read_text('utf8')
             for old in ('NOTIFY_SOCKET','vpn-panel.service',"'apply'",'svc.PANEL'):
                 self.assertNotIn(old,source,name)
@@ -101,6 +101,17 @@ class Lifecycle(unittest.TestCase):
         for opt in ('ProxyCommand=none','ProxyJump=none','ControlPath=none','StrictHostKeyChecking=yes'):
             self.assertIn(opt,launcher.SSH)
 
+    def test_main_entry(self):
+        entry=str(s.ROOT/'main.py')
+        with patch.object(deploy,'main') as start,patch.object(sys,'argv',[entry]):
+            runpy.run_path(entry,run_name='main')
+            start.assert_not_called()
+            runpy.run_path(entry,run_name='__main__')
+            with patch.object(sys,'argv',[entry,'check']),self.assertRaises(SystemExit):
+                runpy.run_path(entry,run_name='__main__')
+            start.assert_called_once_with(['run'])
+        self.assertIn('main.py',launcher.FILES)
+
     def test_foreground_shutdown_and_rebind(self):
         # 使用真实 HTTP、SQLite、线程与空闲子进程，替换 Linux 专用的环境和 journalctl。
         cfg={'PANEL_PREFIX':'smoke-test','PANEL_PORT':'0','PANEL_PASSWORD':'a'*30,'SERVER_IP':'192.0.2.1'}
@@ -133,7 +144,8 @@ class Lifecycle(unittest.TestCase):
               patch.object(deploy.os,'umask')):
             visitor=threading.Thread(target=visit)
             visitor.start()
-            deploy.main(['run'])
+            with patch.object(sys,'argv',['main.py']):
+                runpy.run_path(str(s.ROOT/'main.py'),run_name='__main__')
             visitor.join(4)
             state.mkdir.assert_called_once_with(mode=0o700,exist_ok=True)
             ctl.assert_not_called();scripts.assert_not_called()
