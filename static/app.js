@@ -13,14 +13,82 @@ function table(head,rows,empty='暂无记录'){
  return `<div class="scroll"><table><thead><tr>${head.map(x=>`<th>${esc(x)}</th>`).join('')}</tr></thead><tbody>${rows.map(r=>'<tr>'+r.map(v=>`<td>${v}</td>`).join('')+'</tr>').join('')}</tbody></table></div>`;
 }
 function display(html,id){const node=$(id);if(node._html!==html){let x=node.firstElementChild?.scrollLeft||0;node.innerHTML=html;node._html=html;if(node.firstElementChild)node.firstElementChild.scrollLeft=x}}
-function toast(msg){clearTimeout(timer);$('toast').textContent=msg;$('toast').hidden=false;timer=setTimeout(()=>$('toast').hidden=true,4200)}
-function signedOut(){csrf='';state=null;selected='';$('login').hidden=false;$('main').hidden=true;all('dialog[open]').forEach(d=>d.close())}
-async function api(path,body){
- const res=await fetch('./api/'+path,{method:body?'POST':'GET',headers:body?{'Content-Type':'application/json','X-CSRF':csrf}:{},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(8000)});
- if(res.status===401)signedOut();const data=await res.json();if(!res.ok)throw Error(data.error||'请求失败');return data;
+function toast(msg,duration=4200){clearTimeout(timer);$('toast').textContent=msg;$('toast').hidden=false;timer=setTimeout(()=>$('toast').hidden=true,duration)}
+function signedOut(){clearTimeout(timer);$('toast').hidden=true;csrf='';state=null;selected='';$('login').hidden=false;$('main').hidden=true;all('dialog[open]').forEach(d=>d.close())}
+class PanelError extends Error {
+ constructor(message,status){super(message);this.status=status}
 }
-$('loginForm').onsubmit=async e=>{e.preventDefault();$('loginError').textContent='';try{csrf=(await api('login',{password:$('pass').value})).csrf;await refresh()}catch(e){$('loginError').textContent=e.message}finally{$('pass').value=''}};
-$('logout').onclick=async()=>{try{await api('logout',{})}finally{location.reload()}};
+const errorText=e=>e instanceof PanelError?e.message:'页面无法处理返回的数据，请刷新页面后再试。';
+const operations={login:'登录',logout:'退出登录',status:'读取面板状态',ips:'读取来源 IP 列表',
+ search:'查询访问记录',audit:'读取操作记录',client:'下载 clash.yaml'};
+const httpReasons={400:'请求格式有误，请检查输入',401:'登录已失效，请重新登录',403:'请求被拒绝，请刷新页面并确认权限',
+ 404:'找不到接口，请检查面板地址，并确认页面和服务器使用的是同一版本',405:'接口不支持该请求，请核对前后端版本',408:'请求超时，请检查网络',
+ 409:'当前状态不允许此操作，请先核对服务状态',413:'提交的数据过大，请减少内容',429:'请求过于频繁，请稍后再试',
+ 500:'服务器内部错误，请查看面板运行日志',502:'网关未收到有效响应，请检查面板服务',503:'服务暂不可用，请检查面板运行状态',
+ 504:'网关等待超时，请检查面板服务和网络'};
+function validResult(key,d){
+ if(!d||typeof d!=='object'||Array.isArray(d))return false;
+ const arrays=(...keys)=>keys.every(k=>Array.isArray(d[k]));
+ switch(key){
+  case 'login':return typeof d.csrf==='string'&&!!d.csrf;
+  case 'status':return typeof d.csrf==='string'&&!!d.csrf&&!!d.info&&typeof d.today==='string'&&arrays('days','rates');
+  case 'ip':return !!d.ip&&arrays('live','days','hosts','visits');
+  case 'ips':case 'audit':case 'search':return arrays('rows')&&d.page>0&&d.size>0&&Number.isInteger(d.total);
+  case 'action':return typeof d.message==='string'&&!!d.message.trim();
+  case 'ip-limit':return 'policy' in d;
+  case 'logout':return true;
+  default:return false;
+ }
+}
+async function api(path,body){
+ const key=path.split('?')[0],session=csrf;
+ const label=key==='ip'?`读取 ${new URLSearchParams(path.split('?')[1]).get('ip')} 的详情`:
+  key==='ip-limit'?`保存 ${body.ip} 的限制`:key==='action'?actions[body.action][0]:operations[key];
+ let res;
+ function fail(reason,uncertain=false){
+  const status=res?`（HTTP ${res.status}）`:'';
+  const check=uncertain&&['action','ip-limit'].includes(key);
+  const advice=check?'。请先核对操作记录（服务管理 → 操作记录），避免重复提交。':'。';
+  throw new PanelError(`${label}${check?'未收到确认':'失败'}${status}。${reason.replace(/[。！]$/,'')}${advice}`,res?.status);
+ }
+ try{
+  res=await fetch('./api/'+path,{method:body?'POST':'GET',headers:body?{'Content-Type':'application/json','X-CSRF':csrf}:{},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(8000)});
+  if(res.status===401&&key!=='login'){
+   if(session===csrf){
+    signedOut();
+    if(session)$('loginError').textContent='登录已失效，请重新登录。';
+   }
+   fail(httpReasons[401]);
+  }
+  const mime=res.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
+  if(key==='client'&&res.ok){
+   if(mime!=='application/yaml')fail('返回的不是 YAML 配置文件，已取消下载，请核对面板版本');
+   const file=await res.blob();
+   if(!file.size||!(await file.text()).trim())fail('配置文件为空，已取消下载，请检查服务器上的客户端配置');
+   return file;
+  }
+  const text=(await res.text()).trim();
+  let data;
+  try{data=JSON.parse(text)}catch{/* 错误页和空响应优先按 HTTP 状态解释。 */}
+  if(!res.ok){
+   const reason=key==='login'&&res.status===401?'密码有误或尝试过多，请稍后再试':httpReasons[res.status];
+   // 仅使用面板返回的简短中文提示，避免展示网关页面、调试堆栈和响应正文。
+   const hint=res.headers.get('X-Panel-Error')==='1'&&mime==='application/json'&&typeof data?.error==='string'&&/^[^<>\r\n]{1,160}$/.test(data.error)&&/[\u4e00-\u9fff]/.test(data.error)?data.error:null;
+   fail(hint||reason||'服务器拒绝了请求，请检查面板运行日志',res.status>=500||res.status===408);
+  }
+  if(!text)fail('服务器没有返回内容，请检查面板是否正在运行',true);
+  if(text.startsWith('<'))fail('接口返回了网页，请检查面板地址和反向代理设置',true);
+  if(data===undefined)fail('返回的数据不完整或格式有误，请刷新页面。如果仍然失败，请检查面板运行日志',true);
+  if(!validResult(key,data))fail('响应缺少必要数据，请刷新页面并核对面板版本',true);
+  return data;
+ }catch(e){
+  if(e instanceof PanelError)throw e;
+  if(e.name==='TimeoutError'||e.name==='AbortError')fail('等待超过 8 秒，请检查网络和面板服务',true);
+  fail(res?'接收数据时连接中断，请检查网络':'无法连接面板，请检查网络和面板服务',true);
+ }
+}
+$('loginForm').onsubmit=async e=>{e.preventDefault();$('loginError').textContent='';try{csrf=(await api('login',{password:$('pass').value})).csrf;await refresh()}catch(e){$('loginError').textContent=errorText(e)}finally{$('pass').value=''}};
+$('logout').onclick=async()=>{try{await api('logout',{});location.reload()}catch(e){if(state)toast(errorText(e),8000)}};
 all('[data-tab]').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;$('title').textContent=b.textContent;all('[data-tab]').forEach(t=>{t.classList.toggle('selected',t===b);$(t.dataset.tab).hidden=t!==b});if(state)render()});
 function plot(){
  if(!state||tab!=='overview')return;
@@ -76,7 +144,7 @@ function editLimit({ip,rule,used}){
  for(const [id,key] of [['rateUp','up'],['rateDown','down'],['quota','quota']])$(id).value=rule?.[key]||0;
  setMode(rule?.blocked?'block':'set');
  $('limitCommit').disabled=!!(state.preview||state.busy||!state.info.present);
- if($('limitCommit').disabled)$('limitError').textContent=state.preview?'演示模式，仅供查看':'请确认 VPN 已安装且没有其他操作正在执行。';
+ if($('limitCommit').disabled)$('limitError').textContent=state.preview?'演示模式，仅供查看':state.busy?`正在执行「${state.busy}」，请等待完成后再修改限制。`:'请先安装 VPN，再设置 IP 限制。';
  $('limitDialog').showModal();
 }
 $('ips').onclick=e=>{const ip=e.target.closest('[data-limit]')?.dataset.limit;if(ip)editLimit(ipRows.get(ip))};
@@ -90,7 +158,7 @@ $('limitForm').onsubmit=async e=>{
  const field=(id,key)=>limitMode==='set'?Number($(id).value):limitMode==='block'?(rule?.[key]||0):0;
  const data={ip,up:field('rateUp','up'),down:field('rateDown','down'),quota:field('quota','quota'),blocked:limitMode==='block',password:$('limitPassword').value};
  if(limitMode==='set'&&!data.up&&!data.down&&!data.quota){$('limitError').textContent='请填写至少一项限制，或选择「解除全部」。';return}
- $('limitCommit').disabled=true;
+ $('limitCommit').disabled=true;$('limitError').textContent='';
  try{
   const {policy}=await api('ip-limit',data);
   if(!state)return;
@@ -98,7 +166,7 @@ $('limitForm').onsubmit=async e=>{
   if(tab==='overview')sources.load(true);
   if(limitTarget===ip)$('limitDialog').close();
   toast(policy?'已更新 '+ip+' 的限制':'已解除 '+ip+' 的限制');await refresh();
- }catch(err){if(limitTarget===ip)$('limitError').textContent=err.message}
+ }catch(err){if(limitTarget===ip)$('limitError').textContent=errorText(err)}
  finally{$('limitCommit').disabled=false}
 };
 function records(id,section,endpoint,sizes,draw){
@@ -138,9 +206,9 @@ function records(id,section,endpoint,sizes,draw){
    if(manual)jump.value='';
   }catch(e){
    if(seq===sequence&&state&&tab===section&&(manual||!count.textContent)){
-    if(section==='history')$('filterError').textContent=e.message;
-    else if(manual)toast(e.message);
-    else count.textContent=section==='overview'?'暂时无法读取来源 IP':'暂时无法读取操作记录';
+    if(section==='history')$('filterError').textContent=errorText(e);
+    else if(manual)toast(errorText(e),8000);
+    else count.textContent=errorText(e);
    }
   }finally{if(seq===sequence)pending=false}
  }
@@ -209,7 +277,7 @@ async function detail(ip){const d=await api('ip?ip='+encodeURIComponent(ip));if(
  display(`<p>首次观测 ${clock(first?.[4])}　·　最近观测 ${clock(last?.[5])}　·　观测连接 ${d.days.reduce((n,x)=>n+x[3],0)} 次</p><h3>当前连接</h3>`+table(['来源端口','往返延迟','连接上传','连接下载','上传速率','下载速率'],d.live.map(x=>[x.port,x.rtt?x.rtt+' ms':'—',size(x.up),size(x.down),size(x.tx)+'/s',size(x.rx)+'/s']),'目前没有活跃连接')+'<h3>每日流量</h3>'+table(['日期','上传','下载','合计','观测连接'],d.days.map(([t,u,v,n])=>[t,size(u),size(v),size(u+v),n]))+'<h3>常用目标 · 按记录次数</h3>'+table(['域名或 IP','次数','最近访问'],d.hosts.map(([h,n,t])=>[esc(h),n,clock(t)]))+'<h3>最近访问 · 最多 200 条</h3>'+table(['时间','来源端口','协议','目标地址','端口'],d.visits.map(([ts,p,proto,h,t])=>[clock(ts),p,esc(proto),esc(h),t])),'ipdata');
  if(!$('detail').open){$('detail').showModal();$('ipdata').scrollTop=0}
 }
-document.addEventListener('click',e=>{const ip=e.target.closest('[data-ip]')?.dataset.ip;if(ip){selected=ip;detail(ip).catch(e=>{if(selected===ip){selected='';toast(e.message)}})}});
+document.addEventListener('click',e=>{const ip=e.target.closest('[data-ip]')?.dataset.ip;if(ip){selected=ip;detail(ip).catch(e=>{if(selected===ip){selected='';toast(errorText(e),8000)}})}});
 $('closeDetail').onclick=()=>$('detail').close();$('detail').onclose=()=>{selected=''};
 $('stopVpn').onclick=()=>confirmAction('stop');
 $('restartVpn').onclick=()=>confirmAction('restart');
@@ -220,15 +288,13 @@ const actions={
  download:['下载 clash.yaml','将核对当前服务的地址、用户标识和兼容选项。文件含有连接凭据，请妥善保管。'],pause:['暂停 VPN','所有客户端将断开，配置和密钥会保留。面板重启后仍保持暂停，点击继续即可恢复。'],resume:['继续 VPN','恢复原有服务和密钥，客户端可以重新连接。'],install:['安装 VPN','将在服务器上执行 scripts/install.sh，下载并校验 Xray，生成一套新的客户端配置。'],uninstall:['卸载 VPN','将执行 scripts/uninstall.sh，删除以下服务链接和运行目录，包括密钥。旧客户端配置将失效，同时清除来源 IP 限制。面板、统计库、历史备份和项目脚本会保留。'], 'log-on':['开启访问记录','会备份服务配置并短暂重启运行中的 VPN。来源 IP、目标域名或 IP、端口和时间会进入系统日志和面板，仅在获得使用者同意后开启。'], 'log-off':['关闭访问记录','会备份配置并短暂重启运行中的 VPN。面板已有记录按保留期到期，系统日志按服务器策略保留。']};
 function confirmAction(a){choice=a;const del=a==='uninstall',auth=!['start','stop','restart','pause','resume'].includes(a);$('actionTitle').textContent=actions[a][0];$('explain').textContent=actions[a][1];$('files').hidden=!del;$('files').textContent='/root/my-vpn/\n  INSTALL.json   config.json   clash.yaml\n  xray   my-vpn.service\n/etc/systemd/system/my-vpn.service\n/etc/systemd/system/multi-user.target.wants/my-vpn.service';$('confirmLabel').hidden=!del;$('phrase').required=del;$('recheck').hidden=!auth;$('again').required=auth;$('actionError').textContent='';$('commit').classList.toggle('danger',del);$('commit').textContent='确认'+actions[a][0];$('confirm').showModal()}
 $('cancel').onclick=()=>$('confirm').close();$('confirm').onclose=()=>$('actionForm').reset();
-$('actionForm').onsubmit=async e=>{e.preventDefault();$('commit').disabled=true;try{
+$('actionForm').onsubmit=async e=>{e.preventDefault();$('commit').disabled=true;$('actionError').textContent='';try{
  if(choice==='download'){
-  const res=await fetch('./api/client',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF':csrf},body:JSON.stringify({password:$('again').value})});
-  if(!res.ok)throw Error((await res.json()).error||'下载失败');
-  if(!res.headers.get('Content-Type')?.startsWith('application/yaml'))throw Error('文件格式不正确');
-  const link=document.createElement('a');link.href=URL.createObjectURL(await res.blob());link.download='clash.yaml';link.click();
+  const file=await api('client',{password:$('again').value});
+  const link=document.createElement('a');link.href=URL.createObjectURL(file);link.download='clash.yaml';link.click();
   setTimeout(()=>URL.revokeObjectURL(link.href),30000);$('confirm').close();toast('配置已校验，正在下载');return;
  }
- let r=await api('action',{action:choice,password:$('again').value,confirm:$('phrase').value});$('confirm').close();toast(r.message);await refresh()}catch(e){$('actionError').textContent=e.name==='TimeoutError'||e.name==='TypeError'?'未收到服务器确认，请先核对操作记录。':e.message}finally{$('commit').disabled=false}};
+ let r=await api('action',{action:choice,password:$('again').value,confirm:$('phrase').value});$('confirm').close();toast(r.message);await refresh()}catch(e){$('actionError').textContent=errorText(e)}finally{$('commit').disabled=false}};
 async function refresh(){
  if(busy)return;
  busy=true;
@@ -237,7 +303,7 @@ async function refresh(){
   try{next=await api('status')}
   catch(e){
    // 保留最后一次成功的快照。401 已由 api 处理，首次加载失败需给出提示。
-   if(!state){$('login').hidden=false;if(e.message!=='请登录')$('loginError').textContent='暂时无法读取状态，请稍后重试。'}
+   if(!state){$('login').hidden=false;if(e.status!==401)$('loginError').textContent=errorText(e)}
    return;
   }
   state=next;csrf=state.csrf;

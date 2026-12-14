@@ -494,6 +494,50 @@ class Http(unittest.TestCase):
         for path in ('/','/app.js','/style.css','/favicon.svg'):
             self.assertEqual(self.req(path)[0].status,200)
 
+    def test_login_messages(self):
+        for attempt in range(9):
+            response,data=self.req('/api/login',{'password':'wrong'})
+            self.assertEqual(response.status,401 if attempt<8 else 429)
+            self.assertIn('密码不正确' if attempt<8 else '1 分钟',json.loads(data)['error'])
+
+    def test_operation_messages(self):
+        for error,hint in [(subprocess.CalledProcessError(7,'private-dump'),'退出码 7'),
+                           (subprocess.TimeoutExpired('private-dump',10),'超时'),
+                           (PermissionError('private-dump'),'权限不足'),
+                           (RuntimeError('请检查 private-dump'),'内部错误'),
+                           (panel.PanelInputError('仅可重启运行中的 VPN'),'仅可重启')]:
+            with patch.object(s,'control',side_effect=error),patch('builtins.print') as log:
+                self.assertEqual(self.app.operate('restart',{})[0],202)
+                self.assertTrue(self.app.action_lock.acquire(timeout=2))
+                self.app.action_lock.release()
+                result=history.paginate(self.app.store,{},audit=True)['rows'][0][2]
+                self.assertIn(hint,result)
+                self.assertNotIn('private-dump',result+str(log.call_args_list))
+        stop=Mock()
+        stop.is_set.side_effect=[False,True]
+        with patch.object(s,'installed',side_effect=PermissionError('private-dump')):
+            m.collect(self.app.store,stop)
+        self.assertIn('权限不足',self.app.store.error)
+        self.assertNotIn('private-dump',self.app.store.error)
+
+    def test_api_explanations(self):
+        r,b=self.req('/api/login',{'password':self.cfg['PANEL_PASSWORD']})
+        self.headers.update({'Cookie':r.getheader('Set-Cookie').split(';')[0],'X-CSRF':json.loads(b)['csrf']})
+        for path,body,code,reason in [('/api/ip',None,400,'来源 IP'),('/api/ip?ip=invalid',None,400,'来源 IP'),
+                ('/api/missing',None,404,'接口'),('/api/ips',[],400,'请求数据'),
+                ('/api/search',{'ip':'invalid'},400,'来源 IP'),('/api/ips',{'q':'a'*2100},413,'过大')]:
+            response,data=self.req(path,body)
+            self.assertEqual(response.status,code)
+            self.assertEqual(response.getheader('X-Panel-Error'),'1')
+            self.assertIn(reason,json.loads(data)['error'])
+        for failure,hint in [(sqlite3.OperationalError('private-dump'),'数据库'),(RuntimeError('private-dump'),'内部错误'),(ValueError('请检查 private-dump'),'内部错误')]:
+            with patch.object(self.app.store,'snapshot',side_effect=failure):
+                response,data=self.req('/api/ip?ip=192.0.2.17')
+                self.assertEqual(response.status,500)
+                self.assertNotIn(b'private-dump',data)
+                self.assertIn(hint,json.loads(data)['error'])
+        self.assertEqual(self.req('/api/ip?ip=192.0.2.17')[0].status,200)
+
     def test_boundaries(self):
         self.assertEqual(self.req('/api/status')[0].status,401)
         self.assertEqual(self.req('/api/ips',{})[0].status,401)

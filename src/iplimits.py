@@ -5,7 +5,7 @@ import subprocess
 import threading
 import time
 
-from src import service as svc
+from src import service as svc, PanelInputError, PanelOperationError, explain_error
 
 TABLE = 'vp_source_qos'
 OWNER = 'vpn_panel_source_v1'
@@ -14,13 +14,13 @@ GIB = 1024**3
 
 def address(value):
     if not isinstance(value, str) or '%' in value:
-        raise ValueError('请选择单个来源 IP')
+        raise PanelInputError('请选择单个来源 IP')
     try:
         ip = ipaddress.ip_address(value)
     except ValueError:
-        raise ValueError('来源 IP 格式无效') from None
+        raise PanelInputError('来源 IP 格式无效') from None
     if ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_link_local:
-        raise ValueError('不能限制本机或特殊地址')
+        raise PanelInputError('不能限制本机或特殊地址')
     return str(ip)
 
 
@@ -55,15 +55,15 @@ def apply(plan):
         if exists:
             items = json.loads(svc.run('nft','-j','list','table','inet',TABLE,timeout=2))['nftables']
             if not any(t.get('chain',{}).get('name')==OWNER for t in items):
-                raise RuntimeError('同名规则表归属不明，未覆盖')
+                raise PanelOperationError('同名规则表归属不明，未覆盖')
         text = ruleset(plan,exists)
         if text:
             for flags in (['-c'],[]):
                 subprocess.run(['nft',*flags,'-f','-'],input=text,text=True,check=True,capture_output=True,timeout=3)
     except FileNotFoundError:
-        raise RuntimeError('服务器缺少 nft，请先安装 nftables') from None
+        raise PanelOperationError('服务器缺少 nft，请先安装 nftables') from None
     except (OSError,subprocess.SubprocessError,KeyError,json.JSONDecodeError):
-        raise RuntimeError('无法更新 IP 限制，请检查 nftables 和运行权限') from None
+        raise PanelOperationError('无法更新 IP 限制，请检查 nftables 和运行权限') from None
 
 
 class Policies:
@@ -102,7 +102,7 @@ class Policies:
             try:
                 apply(plan)
             except RuntimeError as exc:
-                self.problem = str(exc)
+                self.problem = explain_error(exc)
                 self.retry = time.monotonic()+30
                 return
             self.applied,self.problem = plan,''
@@ -125,16 +125,16 @@ class Policies:
         ip = address(data.get('ip'))
         up,down,quota,blocked = (data.get(k) for k in ('up','down','quota','blocked'))
         if type(blocked) is not bool or any(type(n) is not int or not 0<=n<=10000 for n in (up,down,quota)):
-            raise ValueError('速率和月额度必须为 0 至 10000 的整数')
+            raise PanelInputError('速率和月额度必须为 0 至 10000 的整数')
         with self.lock:
             if not svc.installed():
-                raise ValueError('未安装 VPN')
+                raise PanelInputError('未安装 VPN')
             old = self.read(month)
             with self.store.lock:
                 total,used = self.store.db.execute('''SELECT count(*),coalesce(sum(CASE WHEN day BETWEEN ? AND ?
                     THEN up+down ELSE 0 END),0) FROM daily WHERE ip=?''',(month+'-01',month+'-31',ip)).fetchone()
             if not total and ip not in old:
-                raise ValueError('请选择已记录的来源 IP')
+                raise PanelInputError('请选择已记录的来源 IP')
             items = old.copy()
             if up or down or quota or blocked:
                 items[ip] = dict(up=up,down=down,quota=quota,blocked=blocked,used=used)

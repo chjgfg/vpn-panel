@@ -8,12 +8,20 @@ import sys
 
 if __name__ == '__main__' and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from src import service as svc, monitor, accounts, history
+from src import service as svc, monitor, accounts, history, PanelInputError, PanelOperationError, explain_error
 
 ASSETS = {'/': ('index.html','text/html'), '/app.js': ('app.js','text/javascript'), '/style.css':('style.css','text/css'),
           '/favicon.svg':('favicon.svg','image/svg+xml')}
 ACTIONS = {'start':'启动 VPN', 'stop':'停止 VPN', 'restart':'重启 VPN', 'add-user':'新增账号', 'limit':'调整限速', 'pause':'暂停 VPN', 'resume':'继续 VPN', 'install':'安装 VPN', 'uninstall':'卸载 VPN',
            'log-on':'开启访问记录', 'log-off':'关闭访问记录'}
+
+
+def report_error(context,exc):
+    # 不记录请求内容、管理入口、命令参数或异常原文。
+    frame=exc.__traceback__
+    while frame.tb_next:
+        frame=frame.tb_next
+    print(f'{context} {type(exc).__name__} · {frame.tb_frame.f_code.co_name}:{frame.tb_lineno}',file=sys.stderr,flush=True)
 
 
 class App:
@@ -33,7 +41,7 @@ class App:
             now=time.monotonic()
             self.failed=[t for t in self.failed if t > now-60]
             if len(self.failed)>=8:
-                return None
+                raise PanelInputError('登录尝试过于频繁，请等 1 分钟再试')
             if not self.password(password):
                 self.failed.append(now)
                 return None
@@ -43,19 +51,21 @@ class App:
             return sid,csrf
 
     def operate(self, key, data):
-        if self.preview or key not in ACTIONS:
-            return 403,'仅供查阅或操作无效'
+        if self.preview:
+            return 403,'演示模式只能查看，无法更改 VPN'
+        if not isinstance(key,str) or key not in ACTIONS:
+            return 403,'面板不支持这项操作，请刷新页面后再试'
         if key in ('install','uninstall','log-on','log-off','add-user','limit') and not self.password(data.get('password')):
             return 403,'请重新输入面板密码'
         if key == 'uninstall' and data.get('confirm')!='DELETE /root/my-vpn':
-            return 400,'确认文字不匹配'
+            return 400,'卸载确认文字不匹配，请按提示逐字输入，注意空格和大小写'
         if not self.action_lock.acquire(False):
-            return 409,'另一项操作正在执行'
+            return 409,'另一项操作正在执行，请等操作记录显示结果后再试'
         label=ACTIONS[key]
         if key in ('add-user','limit'):
             try:
                 label+=' · '+accounts.validate(data.get('user'))
-            except ValueError as err:
+            except PanelInputError as err:
                 self.action_lock.release()
                 return 400,str(err)
         self.store.busy=label
@@ -74,13 +84,13 @@ class App:
                     svc.execute_script(key,self.config['SERVER_IP'],data.get('confirm',''))
                 self.store.audit(label,'已完成')
             except Exception as e:
-                desc = str(e) if type(e) in (ValueError,RuntimeError) and str(e).startswith(('请','未','脚本','安装','卸载','已','服务','还','运行')) else type(e).__name__
-                self.store.audit(label,'失败 · '+desc)
+                report_error(label,e)
+                self.store.audit(label,'失败 · '+explain_error(e))
             finally:
                 self.store.busy=''
                 self.action_lock.release()
         threading.Thread(target=worker,daemon=False).start()
-        return 202,'已提交，请查看操作记录'
+        return 202,f'已提交「{label}」，请在操作记录中查看执行结果。'
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -93,8 +103,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def reply(self,code,obj,mime='application/json',cookie=None,location=None):
         data = obj if isinstance(obj,bytes) else json.dumps(obj,ensure_ascii=False).encode()
+        self.responding=True
         self.send_response(code)
         self.send_header('Content-Type',mime+'; charset=utf-8')
+        if code>=400 and isinstance(obj,dict) and 'error' in obj:
+            self.send_header('X-Panel-Error','1')
         self.send_header('Content-Length',str(len(data)))
         self.send_header('Cache-Control','no-store')
         self.send_header('X-Content-Type-Options','nosniff')
@@ -133,23 +146,34 @@ class Handler(BaseHTTPRequestHandler):
         host=self.headers.get('Host')
         post=self.command=='POST'
         if len(self.headers.get_all('Host',[]))!=1 or host not in self.server.allowed_hosts:
-            return self.reject_request(403,{'error':'请使用配置的面板地址'})
+            return self.reject_request(403,{'error':'访问地址与面板配置不符，请核对服务器地址和端口'})
         if post and (self.headers.get_all('Origin')!=['http://'+host] or self.headers.get('Content-Type')!='application/json'):
-            return self.reject_request(403,{'error':'请求来源或格式不正确'})
+            return self.reject_request(403,{'error':'请求来源或格式不符合要求，请从面板原页面提交'})
         if not post and route in ASSETS:
             name,mime=ASSETS[route]
             return self.reply(200,(svc.ROOT / 'static' / name).read_bytes(),mime)
         if post:
-            size=int(self.headers.get('Content-Length','0'))
-            if not 0 < size <= (1048576 if route=='/api/import' else 2048):
-                return self.reply(400,{})
-            body=json.loads(self.rfile.read(size))
+            try:
+                size=int(self.headers.get('Content-Length','0'))
+            except ValueError:
+                size=0
+            if size<=0:
+                return self.reply(400,{'error':'请求数据为空或长度无效，请刷新页面后重新提交'})
+            if size > (1048576 if route=='/api/import' else 2048):
+                return self.reject_request(413,{'error':'请求数据过大，请减少提交的内容'})
+            try:
+                body=json.loads(self.rfile.read(size))
+            except (ValueError,RecursionError):
+                return self.reply(400,{'error':'请求数据不完整或无法解析，请刷新页面后重新提交'})
             if not isinstance(body,dict):
-                return self.reply(400,{})
+                return self.reply(400,{'error':'请求数据格式不正确，需要一个 JSON 对象，请核对面板版本'})
             if route=='/api/login':
-                login=app.login(body.get('password'))
+                try:
+                    login=app.login(body.get('password'))
+                except PanelInputError as exc:
+                    return self.reply(429,{'error':str(exc)})
                 if not login:
-                    return self.reply(401,{'error':'密码有误或尝试过多，请稍后再试'})
+                    return self.reply(401,{'error':'面板密码不正确，请检查大小写后重新输入'})
                 return self.reply(200,{'csrf':login[1]},cookie=login[0])
         cookie=SimpleCookie(self.headers.get('Cookie',''))
         sid=cookie['vp_sid'].value if 'vp_sid' in cookie else ''
@@ -158,35 +182,29 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(401,{'error':'请登录'})
         if post:
             if not hmac.compare_digest(self.headers.get('X-CSRF',''),csrf):
-                return self.reply(403,{'error':'请刷新后重试'})
+                return self.reply(403,{'error':'页面验证已失效，请刷新面板后再试'})
+            if app.preview and route in ('/api/ip-limit','/api/client','/api/import'):
+                return self.reply(403,{'error':'演示模式只能查看，无法执行这项操作'})
             if route=='/api/ip-limit':
-                if app.preview or not app.password(body.get('password')):
-                    return self.reply(403,{'error':'请重新确认面板密码'})
+                if not app.password(body.get('password')):
+                    return self.reply(403,{'error':'面板密码不正确，请重新输入后再保存限制'})
                 if not app.action_lock.acquire(False):
                     return self.reply(409,{'error':'正在执行服务操作，请稍后再试'})
                 try:
                     policy=app.store.policies.update(body,monitor.day(time.time())[:7])
-                except (ValueError,RuntimeError) as exc:
-                    return self.reply(400,{'error':str(exc)})
                 finally:
                     app.action_lock.release()
                 return self.reply(200,{'policy':policy})
             if route=='/api/ips':
-                try:
-                    return self.reply(200,app.store.ip_page(body))
-                except ValueError as exc:
-                    return self.reply(400,{'error':str(exc)})
-            if route in ('/api/search','/api/audit'):
-                try:
-                    result = (history.paginate(app.store,body,audit=True) if route=='/api/audit'
-                              else history.search(app.store,body))
-                except ValueError as exc:
-                    return self.reply(400,{'error':str(exc)})
-                return self.reply(200,result)
+                return self.reply(200,app.store.ip_page(body))
+            if route=='/api/search':
+                return self.reply(200,history.search(app.store,body))
+            if route=='/api/audit':
+                return self.reply(200,history.paginate(app.store,body,audit=True))
             if route=='/api/import':
-                if app.preview or not app.password(body.get('password')) or body.get('consent') is not True:
+                if not app.password(body.get('password')) or body.get('consent') is not True:
                     return self.reply(403,{'error':'请确认用户授权和面板密码'})
-                name=accounts.validate(body['user'])
+                name=accounts.validate(body.get('user'))
                 if name not in accounts.users(accounts.read_config()):
                     return self.reply(400,{'error':'请选择已有账号'})
                 try:
@@ -196,13 +214,15 @@ class Handler(BaseHTTPRequestHandler):
                 app.store.audit('导入浏览记录 · '+name,'新增 '+str(result['added'])+' 条')
                 return self.reply(200,result)
             if route=='/api/client':
-                if app.preview or not app.password(body.get('password')):
-                    return self.reply(403,{'error':'下载前请重新确认密码'})
+                if not app.password(body.get('password')):
+                    return self.reply(403,{'error':'面板密码不正确，请重新输入后再下载'})
                 if not app.action_lock.acquire(False):
                     return self.reply(409,{'error':'正在执行服务操作，请稍后再试'})
                 try:
                     data=accounts.client(app.config['SERVER_IP'],body.get('user','default'))
                     app.store.audit('下载客户端配置','校验通过')
+                except PanelInputError as exc:
+                    return self.reply(409,{'error':str(exc)+'，已取消下载'})
                 except (KeyError,ValueError,OSError,IndexError,TypeError):
                     return self.reply(409,{'error':'当前客户端配置缺失或和服务端不一致，已阻止下载'})
                 finally:
@@ -217,17 +237,35 @@ class Handler(BaseHTTPRequestHandler):
         elif route=='/api/status':
             return self.reply(200,dict(app.store.snapshot(),csrf=csrf,preview=app.preview,server=app.config['SERVER_IP']))
         elif route=='/api/ip':
-            ip=str(ipaddress.ip_address(parse_qs(query)['ip'][0]))
+            addresses=parse_qs(query,keep_blank_values=True).get('ip',[])
+            if len(addresses)!=1 or not addresses[0]:
+                return self.reply(400,{'error':'查看详情需要一个来源 IP，请重新从列表选择'})
+            try:
+                ip=str(ipaddress.ip_address(addresses[0]))
+            except ValueError:
+                return self.reply(400,{'error':'来源 IP 格式无效，请选择完整的 IPv4 或 IPv6 地址'})
             return self.reply(200,app.store.snapshot(ip))
-        self.reply(404,{})
+        self.reply(404,{'error':'找不到接口，请刷新页面并确认面板前后端版本一致'})
 
     def do_GET(self):
+        self.responding=False
         try:
             self.handle_request()
-        except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
-            self.reply(400,{'error':'请求格式错误'})
-        except (BrokenPipeError,ConnectionResetError):
-            pass
+        except (ConnectionError,TimeoutError):
+            return
+        except Exception as exc:
+            if isinstance(exc,PanelInputError):
+                code=400
+            elif isinstance(exc,PanelOperationError):
+                code=409
+            else:
+                code=500
+                report_error('面板请求异常',exc)
+            if not self.responding:
+                try:
+                    self.reply(code,{'error':explain_error(exc)})
+                except (ConnectionError,TimeoutError):
+                    pass
     do_POST=do_GET
     do_HEAD=do_GET
 

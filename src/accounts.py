@@ -5,6 +5,7 @@ import subprocess
 import time
 import uuid
 from src import service as svc
+from src import PanelInputError, PanelOperationError
 
 TABLE = 'vp_account_qos'
 DEFAULT = 'default'
@@ -17,7 +18,7 @@ CAP_TEXT = '# vpn-panel qos v1\n[Service]\nCapabilityBoundingSet=CAP_NET_RAW\n'
 
 def validate(name):
     if not isinstance(name, str) or not re.fullmatch('[a-z][a-z0-9_-]{0,31}', name):
-        raise ValueError('账号以小写字母开头，可用数字、下划线和短横线，最多 32 位')
+        raise PanelInputError('账号以小写字母开头，可用数字、下划线和短横线，最多 32 位')
     return name
 
 
@@ -30,7 +31,7 @@ def name_of(client, index):
     if not value and not index:
         return DEFAULT
     if not value or not value.startswith(PREFIX) or not value.endswith(SUFFIX):
-        raise ValueError('检测到外部账号配置，禁止覆盖')
+        raise PanelInputError('检测到外部账号配置，禁止覆盖')
     return validate(value[len(PREFIX):-len(SUFFIX)])
 
 
@@ -42,7 +43,7 @@ def users(cfg):
     clients = cfg['inbounds'][0]['settings']['clients']
     result = {name_of(c, i): c for i, c in enumerate(clients)}
     if len(result) != len(clients) or next(iter(result)) != DEFAULT:
-        raise ValueError('账号配置不匹配')
+        raise PanelInputError('账号配置不匹配')
     return result
 
 
@@ -52,7 +53,7 @@ def describe(cfg):
         tag = entry.get('tag', '')
         match = re.fullmatch(r'vpq-([a-z][a-z0-9_-]{0,31})-([0-9]+)-([0-9]+)', tag)
         if not match:
-            raise ValueError('检测到外部出口，禁止覆盖')
+            raise PanelInputError('检测到外部出口，禁止覆盖')
         rates[match[1]] = [int(match[2]), int(match[3])]
     return [dict(name=name, up=rates.get(name,[0,0])[0], down=rates.get(name,[0,0])[1]) for name in users(cfg)]
 
@@ -60,23 +61,23 @@ def describe(cfg):
 def change(cfg, action, name, up=0, down=0):
     validate(name)
     if len(cfg['inbounds']) != 1 or cfg['outbounds'][0].get('protocol') != 'freedom':
-        raise ValueError('检测到自定义路由，拒绝覆盖')
+        raise PanelInputError('检测到自定义路由，拒绝覆盖')
     records = describe(cfg)
     items = users(cfg)
     if action == 'add-user':
         if name in items or len(items) >= 128:
-            raise ValueError('账号重复或已达 128 个账号')
+            raise PanelInputError('账号已存在或数量已达 128 个，请核对账号列表')
         items[name] = {'id': str(uuid.uuid4()), 'flow': items[DEFAULT]['flow']}
         records.append(dict(name=name,up=0,down=0))
     elif action == 'limit':
         if name not in items or any(type(n) is not int or not 0 <= n <= 10000 for n in (up,down)):
-            raise ValueError('账号不存在或限速值无效')
+            raise PanelInputError('请确认账号已存在，且上下行速率均为 0 到 10000 的整数')
         next(x for x in records if x['name']==name).update(up=up,down=down)
     else:
-        raise ValueError('未知用户操作')
+        raise PanelInputError('未知用户操作')
     known={o.get('tag') for o in cfg['outbounds'][1:]}
     if 'routing' in cfg and (set(cfg['routing'])!={'rules'} or any(r.get('outboundTag') not in known for r in cfg['routing']['rules'])):
-        raise ValueError('存在外部路由，拒绝覆盖')
+        raise PanelInputError('存在外部路由，拒绝覆盖')
     cfg['inbounds'][0]['settings']['clients'] = list(items.values())
     cfg['outbounds'] = cfg['outbounds'][:1]
     rules = []
@@ -108,7 +109,7 @@ def ruleset(records, existing=False):
                                        ('down',down,f'ct mark {mark} ct direction reply')]:
             n=r[direction]
             if type(n) is not int or not 0<=n<=10000:
-                raise ValueError('无效带宽')
+                raise PanelInputError('无效带宽')
             if n:
                 rate=n*125000
                 chain.append(f'{prefix} limit rate over {rate} bytes/second burst {max(65536,rate//5)} bytes counter drop')
@@ -123,14 +124,14 @@ def apply_rules(records):
     tables = json.loads(svc.run('nft','-j','list','tables'))['nftables']
     found = any(t.get('table', {}).get('name')==TABLE and t['table']['family']=='inet' for t in tables)
     if found and 'comment "vpn-panel managed v1"' not in svc.run('nft','list','table','inet',TABLE):
-        raise RuntimeError('同名网络规则归属不明，操作已阻止')
+        raise PanelOperationError('同名网络规则归属不明，操作已阻止')
     text=ruleset(records,found)
     if text:
         for args in (['-c'],[]):
             subprocess.run(['nft',*args,'-f','-'],input=text,text=True,check=True,capture_output=True,timeout=10)
     enabled=any(r['up'] or r['down'] for r in records)
     if QOS_CAP.is_symlink() or (QOS_CAP.exists() and QOS_CAP.read_text()!=CAP_TEXT):
-        raise RuntimeError('同名服务配置归属不明')
+        raise PanelOperationError('同名服务配置归属不明')
     if enabled != QOS_CAP.exists():
         if enabled:
             svc.atomic(QOS_CAP,CAP_TEXT.encode(),0o644)
@@ -141,7 +142,7 @@ def apply_rules(records):
 
 def manage(action,name,up,down):
     if not svc.installed():
-        raise ValueError('尚未安装 VPN')
+        raise PanelInputError('尚未安装 VPN')
     path=svc.BASE/'config.json'
     old=path.read_bytes()
     before=describe(json.loads(old))

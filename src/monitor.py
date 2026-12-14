@@ -3,6 +3,7 @@ from collections import Counter, defaultdict, deque
 from datetime import datetime, timedelta, timezone
 import ipaddress, json, re, sqlite3, subprocess, threading, time
 from src import service as svc, accounts, history, iplimits
+from src import PanelInputError, explain_error
 
 ZONE = timezone(timedelta(hours=8))
 
@@ -132,11 +133,11 @@ class Store:
     def ip_page(self, filters, now=None):
         page,size,q=filters.get('page',1),filters.get('size',10),filters.get('q','')
         if type(page) is not int or not 1<=page<=10000000:
-            raise ValueError('页码无效')
+            raise PanelInputError('页码必须是从 1 开始的正整数，请重新输入')
         if type(size) is not int or size not in (10,20,50):
-            raise ValueError('每页条数无效')
+            raise PanelInputError('每页条数不支持，请从分页栏的下拉框重新选择')
         if not isinstance(q,str) or len(q)>64:
-            raise ValueError('搜索内容无效')
+            raise PanelInputError('请输入不超过 64 个字符的 IP 关键词')
         q=q.strip().lower()
         today=day(time.time() if now is None else now)
         # 保留统计过期但仍有限制的地址。先按连接数、最近出现和 IP 分页，再汇总当页流量。
@@ -196,7 +197,7 @@ def collect(store,stop):
             store.sample(int(time.time()),current,info)
             store.policies.sync(store.last_day[:7],present)
         except Exception as exc:
-            store.error='采样失败，显示上次数据 · '+type(exc).__name__
+            store.error=('采样失败，显示上次数据' if store.last else '尚未采集到数据')+' · '+explain_error(exc)
             store.prev=None
         stop.wait(2)
 

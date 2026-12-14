@@ -26,6 +26,43 @@ def example():
     return db
 
 
+def check_errors(page):
+    btn=page.locator('#ips .ip-tools [data-ip]').first
+    ip=btn.get_attribute('data-ip')
+    toast=page.locator('#toast')
+    for status,body,reason in [(404,'','找不到接口'),(200,'','没有返回内容'),(200,'{"x":','数据不完整'),
+            (200,'{}','缺少必要数据'),(502,'<html>private-dump</html>','网关'),
+            (200,'<html>private-dump</html>','网页'),(500,'','服务器内部错误'),
+            (500,'{"error":"异常 private-dump"}','服务器内部错误')]:
+        page.route('**/api/ip?*',lambda r:r.fulfill(status=status,body=body,content_type='application/json'),times=1)
+        btn.click();expect(toast).to_be_visible()
+        text=toast.inner_text()
+        assert all(x in text for x in (ip,'详情',f'HTTP {status}',reason)),text
+        assert 'private-dump' not in text and 'Unexpected' not in text
+        if status==404:
+            print(text)
+            page.set_viewport_size({'width':390,'height':650})
+            assert toast.evaluate('el=>el.scrollWidth<=el.clientWidth && el.getBoundingClientRect().right<=innerWidth')
+            page.set_viewport_size({'width':1340,'height':1080})
+        page.evaluate("$('toast').hidden=true")
+    page.evaluate('''()=>{
+        window.originalFetch=window.fetch;
+        window.fetch=(url,opt)=>url.startsWith("./api/ip?")
+            ?Promise.reject(new DOMException("","TimeoutError")):window.originalFetch(url,opt);
+    }''')
+    btn.click();expect(toast).to_contain_text('等待超过 8 秒')
+    page.evaluate("window.fetch=window.originalFetch;$('toast').hidden=true")
+    page.route('**/api/ip?*',lambda r:r.abort(),times=1)
+    btn.click();expect(toast).to_contain_text('网络')
+    page.evaluate("$('toast').hidden=true")
+    btn.click();page.wait_for_selector('#detail[open]');page.click('#closeDetail')
+    page.route('**/api/logout',lambda r:r.fulfill(status=503,body=''),times=1)
+    page.click('#logout');expect(toast).to_contain_text('退出登录')
+    assert page.is_visible('#main')
+    page.evaluate("$('toast').hidden=true")
+    print('Edge PASS · IP detail errors, status codes, privacy, network failure, recovery, logout failure')
+
+
 def check_polling(page,app):
     # 只使用本地内存数据，服务操作由替身接收。
     app.preview=False
@@ -78,9 +115,21 @@ def check_polling(page,app):
     app.store.busy=''
     expect(page.locator('#restartVpn')).to_be_enabled(timeout=7000)
     ready()
+    page.click('#download');page.fill('#again','test')
+    page.route('**/api/client',lambda r:r.fulfill(status=502,body='<html>private-dump</html>'),times=1)
+    page.click('#commit');expect(page.locator('#actionError')).to_contain_text('HTTP 502')
+    assert 'private-dump' not in page.inner_text('#actionError')
+    page.route('**/api/client',lambda r:r.fulfill(status=200,body='<html>private-dump</html>',content_type='text/html'),times=1)
+    page.click('#commit');expect(page.locator('#actionError')).to_contain_text('已取消下载')
+    page.route('**/api/client',lambda r:r.fulfill(status=200,body='',content_type='application/yaml'),times=1)
+    page.click('#commit');expect(page.locator('#actionError')).to_contain_text('文件为空')
+    page.click('#cancel')
     page.click('#restartVpn')
+    page.route('**/api/action',lambda r:r.fulfill(status=202,body=''),times=1)
+    page.click('#commit');expect(page.locator('#actionError')).to_contain_text('先核对操作记录')
     page.click('#commit')
-    expect(page.locator('#actionError')).to_have_text('测试操作未执行')
+    expect(page.locator('#actionError')).to_contain_text('测试操作未执行')
+    expect(page.locator('#actionError')).to_contain_text('HTTP 409')
     page.click('#cancel')
     app.preview=True
     page.evaluate('refresh()')
@@ -220,9 +269,14 @@ def main():
         assert '.env' not in form and 'PANEL_PASSWORD' not in form
         assert page.get_attribute('#pass','placeholder')=='请输入密码'
         assert page.inner_text('#loginForm button')=='登录'
-        print('Edge PASS · tab title, prefixed SVG decoded, login copy')
+        expect(page.locator('#loginForm')).to_be_visible()
+        expect(page.locator('#loginError')).to_have_text('')
+        page.fill('#pass','wrong');page.click('#loginForm button')
+        expect(page.locator('#loginError')).to_contain_text('面板密码不正确')
+        print('Edge PASS · tab title, prefixed SVG decoded, login copy, bad password')
         page.fill('#pass',pw);page.click('#loginForm button');page.wait_for_selector('#ips .ip')
         assert page.inner_text('#online')=='2'
+        check_errors(page)
         assert any(c['name']=='vp_sid' and c['path']=='/'+prefix+'/' for c in page.context.cookies())
         if len(sys.argv)==2:
             page.screenshot(path=sys.argv[1], full_page=True)
@@ -261,7 +315,11 @@ def main():
         page.set_viewport_size({'width':390,'height':844})
         for t in ('manage','history','overview'):
             page.click('[data-tab='+t+']');assert page.evaluate('document.body.scrollWidth <= innerWidth'),t
+        app.sessions.clear()
+        expect(page.locator('#loginError')).to_contain_text('登录已失效',timeout=7000)
+        page.fill('#pass',pw);page.click('#loginForm button');page.wait_for_selector('#main')
         page.click('#logout');page.wait_for_selector('#loginForm');assert not errors,errors
+        expect(page.locator('#loginError')).to_have_text('')
         print('Edge PASS · prefix gate, redirect, cookie scope, login, 3 charts, IP detail, history, preview lock, mobile 390px, logout')
         browser.close()
     server.shutdown();server.server_close()

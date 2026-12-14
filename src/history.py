@@ -4,6 +4,7 @@ from urllib.parse import urlsplit, parse_qsl
 import ipaddress
 import re
 import time
+from src import PanelInputError
 
 ZONE = timezone(timedelta(hours=8))
 PAGE = 50
@@ -23,13 +24,13 @@ def migrate(db):
 def boundary(value, end=False):
     # 结束值包含所选的整天、整分钟或整秒，SQL 使用半开区间。
     if not isinstance(value,str) or not re.fullmatch(r'\d{4}-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d)?)?',value):
-        raise ValueError('请输入有效的北京时间')
+        raise PanelInputError('请输入有效的北京时间')
     try:
         dt = datetime.fromisoformat(value).replace(tzinfo=ZONE)
     except ValueError:
-        raise ValueError('日期或时间无效') from None
+        raise PanelInputError('日期或时间不存在，请检查所选的年月日和时分') from None
     if not 1970 <= dt.year <= 2200:
-        raise ValueError('日期无效')
+        raise PanelInputError('年份需在 1970 到 2200 之间')
     return int(dt.timestamp()) + ({10:86400,16:60,19:1}[len(value)] if end else 0)
 
 
@@ -38,11 +39,11 @@ def paginate(store, filters, *, audit=False, conditions=(), params=()):
     size = filters.get('size',5 if audit else PAGE)
     anchor = filters.get('anchor')
     if type(page) is not int or not 1<=page<=10000000:
-        raise ValueError('页码无效')
+        raise PanelInputError('页码必须是从 1 开始的正整数，请重新输入')
     if type(size) is not int or size not in ((5,10,20) if audit else (20,50,100,200)):
-        raise ValueError('每页条数无效')
+        raise PanelInputError('每页条数不支持，请从分页栏的下拉框重新选择')
     if anchor is not None and (type(anchor) is not int or not 0<=anchor<2**63):
-        raise ValueError('分页位置无效')
+        raise PanelInputError('分页位置已失效，请回到第 1 页重新查询')
     if audit:
         table,columns,order = 'audit','ts,action,result','rowid DESC'
     else:
@@ -65,27 +66,31 @@ def search(store, filters, now=None):
     def text(key,limit):
         value=filters.get(key,'')
         if not isinstance(value,str) or len(value)>limit:
-            raise ValueError('筛选条件无效')
+            label={'q':'关键词','user':'账号','kind':'记录类型','ip':'来源 IP','host':'目标域名',
+                   'proto':'协议','start':'开始时间','end':'结束时间'}[key]
+            raise PanelInputError(f'请检查「{label}」，该项应为不超过 {limit} 个字符的文本')
         return value.strip()
     term,user,kind = text('q',512).lower(),text('user',64),text('kind',10)
     source,host,proto = text('ip',45),text('host',253).lower(),text('proto',5).lower()
     start,end = text('start',19),text('end',19)
     port=filters.get('port','')
-    if kind not in ('','browser','proxy') or proto not in ('','tcp','udp','http','https'):
-        raise ValueError('筛选条件无效')
+    if kind not in ('','browser','proxy'):
+        raise PanelInputError('记录类型无法识别，请重置筛选条件后重新选择')
+    if proto not in ('','tcp','udp','http','https'):
+        raise PanelInputError('协议无法识别，请选择 TCP、UDP、HTTP 或 HTTPS')
     if source:
         try:
             source=str(ipaddress.ip_address(source))
         except ValueError:
-            raise ValueError('请填写完整的来源 IP，部分匹配请用关键词') from None
+            raise PanelInputError('请填写完整的来源 IP，部分匹配请用关键词') from None
     if port!='':
         if not re.fullmatch('[0-9]{1,5}',str(port)) or not 1<=int(port)<=65535:
-            raise ValueError('端口范围为 1 至 65535')
+            raise PanelInputError('端口范围为 1 至 65535')
         port=int(port)
     lower=boundary(start) if start else None
     upper=boundary(end,True) if end else None
     if lower is not None and upper is not None and lower>=upper:
-        raise ValueError('开始时间不能晚于结束时间')
+        raise PanelInputError('开始时间不能晚于结束时间')
     where=['ts>=?']
     args=[max(now-DAYS*86400,lower if lower is not None else 0)]
     for field,value in [('ts<?',upper),('account=?',('' if user=='~' else user) if user else None),
