@@ -171,6 +171,11 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     app.action_lock.release()
                 return self.reply(200,{'policy':policy})
+            if route=='/api/ips':
+                try:
+                    return self.reply(200,app.store.ip_page(body))
+                except ValueError as exc:
+                    return self.reply(400,{'error':str(exc)})
             if route in ('/api/search','/api/audit'):
                 try:
                     result = (history.paginate(app.store,body,audit=True) if route=='/api/audit'

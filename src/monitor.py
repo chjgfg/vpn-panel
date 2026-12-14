@@ -1,5 +1,5 @@
 """按 Xray 入站 socket 增量统计，按北京时间分日。只持久化汇总及已接受的目标地址。"""
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from datetime import datetime, timedelta, timezone
 import ipaddress, json, re, sqlite3, subprocess, threading, time
 from src import service as svc, accounts, history, iplimits
@@ -62,6 +62,7 @@ class Store:
         PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS daily(day TEXT, ip TEXT, up INTEGER, down INTEGER, n INTEGER,
           first INTEGER,last INTEGER,PRIMARY KEY(day,ip));
+        CREATE INDEX IF NOT EXISTS daily_ip_last ON daily(ip,last);
         CREATE TABLE IF NOT EXISTS visits(ts INTEGER,ip TEXT,port INTEGER,proto TEXT,host TEXT,target INTEGER);
         CREATE INDEX IF NOT EXISTS visits_ip ON visits(ip,ts);
         CREATE INDEX IF NOT EXISTS visits_time ON visits(ts);
@@ -71,6 +72,8 @@ class Store:
         self.policies = iplimits.Policies(self)
         self.prev = None
         self.live = []
+        self.online = Counter()
+        self.db.create_function('online_count',1,lambda ip:self.online[ip])
         self.rates = deque(maxlen=90)
         self.last = 0
         self.info = {}
@@ -103,6 +106,7 @@ class Store:
             self.db.executemany('''INSERT INTO daily VALUES(?,?,?,?,?,?,?) ON CONFLICT(day,ip)
               DO UPDATE SET up=up+excluded.up,down=down+excluded.down,n=n+excluded.n,last=excluded.last''',
               [(today,ip,*vals,now,now) for ip,vals in totals.items()])
+            self.online = Counter(row['ip'] for row in self.live)
             self.rates.append([now,round(sum(x[0] for x in totals.values())/dt),round(sum(x[1] for x in totals.values())/dt)])
             self.prev,self.last,self.info,self.error = current,now,info,''
 
@@ -120,6 +124,43 @@ class Store:
         # 调用者已持有 lock 和事务，避免嵌套 SQLite 上下文提前提交策略。
         self.db.execute('INSERT INTO audit VALUES(?,?,?)',(int(time.time()),action,result))
 
+    def ip_rule(self, ip, used):
+        row=self.db.execute('SELECT up,down,quota,blocked FROM ip_limits WHERE ip=?',(ip,)).fetchone()
+        if row:
+            return dict(up=row[0],down=row[1],quota=row[2],blocked=bool(row[3]),used=used)
+
+    def ip_page(self, filters, now=None):
+        page,size,q=filters.get('page',1),filters.get('size',10),filters.get('q','')
+        if type(page) is not int or not 1<=page<=10000000:
+            raise ValueError('页码无效')
+        if type(size) is not int or size not in (10,20,50):
+            raise ValueError('每页条数无效')
+        if not isinstance(q,str) or len(q)>64:
+            raise ValueError('搜索内容无效')
+        q=q.strip().lower()
+        today=day(time.time() if now is None else now)
+        # 保留统计过期但仍有限制的地址。先按连接数、最近出现和 IP 分页，再汇总当页流量。
+        sources='''WITH sources AS (
+            SELECT ip,max(last) AS seen FROM daily GROUP BY ip
+            UNION ALL SELECT ip,0 FROM ip_limits p WHERE NOT EXISTS
+                (SELECT 1 FROM daily d WHERE d.ip=p.ip)) '''
+        with self.lock:
+            all_total,total=self.db.execute(sources+'''
+                SELECT count(*),count(CASE WHEN instr(lower(ip),?) THEN 1 END) FROM sources''',(q,)).fetchone()
+            page=min(page,max(1,(total+size-1)//size))
+            data=self.db.execute(sources+''', current_page AS (
+                SELECT ip,seen,online_count(ip) AS online FROM sources WHERE instr(lower(ip),?)
+                ORDER BY online DESC,seen DESC,ip LIMIT ? OFFSET ?)
+                SELECT p.ip,p.seen,p.online,coalesce(sum(d.up),0),coalesce(sum(d.down),0),coalesce(sum(d.n),0),
+                    sum(CASE WHEN d.day=? THEN d.up+d.down ELSE 0 END),
+                    sum(CASE WHEN d.day BETWEEN ? AND ? THEN d.up+d.down ELSE 0 END)
+                FROM current_page p LEFT JOIN daily d ON d.ip=p.ip GROUP BY p.ip
+                ORDER BY p.online DESC,p.seen DESC,p.ip''',
+                (q,size,(page-1)*size,today,today[:7]+'-01',today[:7]+'-31'))
+            rows=[dict(ip=ip,last=t,online=n,up=u,down=d,count=count,today=traffic,used=used,rule=self.ip_rule(ip,used))
+                  for ip,t,n,u,d,count,traffic,used in data]
+        return dict(page=page,size=size,total=total,allTotal=all_total,rows=rows)
+
     def snapshot(self, ip='', now=None):
         now = int(now or time.time())
         today = day(now)
@@ -127,18 +168,16 @@ class Store:
             def rows(sql,*args):
                 return self.db.execute(sql,args).fetchall()
             if ip:
-                return dict(ip=ip,live=[r for r in self.live if r['ip']==ip],
-                    days=rows('SELECT day,up,down,n,first,last FROM daily WHERE ip=? ORDER BY day DESC',ip),
+                days=rows('SELECT day,up,down,n,first,last FROM daily WHERE ip=? ORDER BY day DESC',ip)
+                used=sum(u+d for date,u,d,*_ in days if date[:7]==today[:7])
+                return dict(ip=ip,used=used,rule=self.ip_rule(ip,used),live=[r for r in self.live if r['ip']==ip],
+                    days=days,
                     hosts=rows('SELECT host,count(*),max(ts) FROM visits WHERE ip=? GROUP BY host ORDER BY count(*) DESC LIMIT 50',ip),
                     visits=rows('SELECT ts,port,proto,host,target FROM visits WHERE ip=? ORDER BY rowid DESC LIMIT 200',ip))
             return dict(info=self.info,last=self.last,error=self.error,journal=self.journal_error,busy=self.busy,
-                limits=self.policies.read(today[:7]),limitsError=self.policies.problem,
-                live=self.live,rates=list(self.rates),today=today,
-                days=rows('SELECT day,sum(up),sum(down) FROM daily GROUP BY day ORDER BY day DESC'),
-                ips=rows('''SELECT ip,sum(up),sum(down),sum(n),min(first),max(last),
-                      sum(CASE WHEN day=? THEN up+down ELSE 0 END),
-                      sum(CASE WHEN day>=? THEN up+down ELSE 0 END) FROM daily GROUP BY ip ORDER BY max(last) DESC''',today,today[:7]+'-01'),
-            )
+                limitsError=self.policies.problem,online=len(self.online),connections=len(self.live),
+                rates=list(self.rates),today=today,
+                days=rows('SELECT day,sum(up),sum(down) FROM daily GROUP BY day ORDER BY day DESC'))
 
 
 def collect(store,stop):

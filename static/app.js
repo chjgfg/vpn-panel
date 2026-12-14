@@ -1,6 +1,7 @@
 'use strict';
 const $=id=>document.getElementById(id), all=sel=>[...document.querySelectorAll(sel)];
 let state,csrf='',range=0,choice='',selected='',busy=false,tab='overview',timer;
+let ipRows=new Map(),detailRow,limitRule;
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const clock=(ts,date=true)=>{if(!ts)return '—';const s=new Date((ts+28800)*1000).toISOString();return (date?s.slice(5,10)+' ':'')+s.slice(11,19)};
 function size(n){let u=0;while(n>=1024&&u<5){n/=1024;u++}return `${n.toFixed(u===0||n>=100?0:n>=10?1:2)} ${['B','KB','MB','GB','TB','PB'][u]}`}
@@ -46,18 +47,14 @@ function limitLabel(rule){
  if(rule.quota && rule.used>=rule.quota*1024**3)return '已达额';
  return rule.up||rule.down?'已限速':'已设额度';
 }
-function renderIPs(){
- const q=$('search').value.trim().toLowerCase(),live=new Map();
- for(const r of state.live)live.set(r.ip,(live.get(r.ip)||0)+1);
- const source=[...state.ips],known=new Set(source.map(r=>r[0]));
- for(const ip of Object.keys(state.limits))if(!known.has(ip))source.push([ip,0,0,0,0,0,0,0]);
- const list=source.filter(r=>r[0].includes(q)).sort((a,b)=>(live.get(b[0])||0)-(live.get(a[0])||0));
- $('ipcount').textContent='· '+list.length;
- $('limitsError').hidden=!state.limitsError;$('limitsError').textContent=state.limitsError;
- const rows=list.map(([ip,u,d,n,f,t,today])=>{
-  const rule=state.limits[ip],label=limitLabel(rule);
+function paintIPs(data,{q},{total,allTotal}){
+ $('total').textContent=`已记录 ${allTotal} 个来源 IP`;
+ $('ipcount').textContent='· '+total;
+ ipRows=new Map(data.map(row=>[row.ip,row]));
+ const rows=data.map(({ip,online,today,up,down,last,rule})=>{
+  const label=limitLabel(rule);
   const tools='<div class="ip-tools"><button class="ip" data-ip="'+esc(ip)+'">详情</button><button class="ip-limit '+(['已禁用','已达额'].includes(label)?'blocked':'')+'" data-limit="'+esc(ip)+'">'+label+'</button></div>';
-  return [ipLink(ip),badge(live.has(ip)?'在线':'离线',live.has(ip)),live.get(ip)||0,size(today),size(u),size(d),clock(t),tools];
+  return [ipLink(ip),badge(online?'在线':'离线',!!online),online,size(today),size(up),size(down),clock(last),tools];
  });
  display(table(['来源 IP','状态','在线连接','今日流量','累计上传','累计下载','最后出现','操作'],rows,q?'没有匹配的 IP':'等待客户端连接，采样后将在这里显示来源 IP'),'ips');
 }
@@ -72,25 +69,24 @@ function setMode(mode){
  $('limitHint').textContent={set:'',block:'立即拦截该 IP 的 VPN 流量，直到手动解除。保留已保存的速率和额度。',clear:'取消禁用、限速和月额度。历史流量记录不变。'}[mode];
  $('limitError').textContent='';
 }
-function editLimit(ip){
- limitTarget=ip;
- const rule=state.limits[ip],row=state.ips.find(r=>r[0]===ip);
+function editLimit({ip,rule,used}){
+ limitTarget=ip;limitRule=rule;
  $('limitIP').textContent=ip;
- $('monthUsed').textContent='本月已用 '+size(row?.[7]||0);
+ $('monthUsed').textContent='本月已用 '+size(used);
  for(const [id,key] of [['rateUp','up'],['rateDown','down'],['quota','quota']])$(id).value=rule?.[key]||0;
  setMode(rule?.blocked?'block':'set');
  $('limitCommit').disabled=!!(state.preview||state.busy||!state.info.present);
  if($('limitCommit').disabled)$('limitError').textContent=state.preview?'演示模式，仅供查看':'请确认 VPN 已安装且没有其他操作正在执行。';
  $('limitDialog').showModal();
 }
-$('ips').onclick=e=>{const ip=e.target.closest('[data-limit]')?.dataset.limit;if(ip)editLimit(ip)};
-$('detailLimit').onclick=()=>editLimit(selected);
+$('ips').onclick=e=>{const ip=e.target.closest('[data-limit]')?.dataset.limit;if(ip)editLimit(ipRows.get(ip))};
+$('detailLimit').onclick=()=>editLimit(detailRow);
 for(const b of all('[data-mode]'))b.onclick=()=>setMode(b.dataset.mode);
 $('limitCancel').onclick=()=>$('limitDialog').close();
 $('limitDialog').onclose=()=>{$('limitForm').reset();limitTarget=''};
 $('limitForm').onsubmit=async e=>{
  e.preventDefault();
- const ip=limitTarget,rule=state.limits[ip];
+ const ip=limitTarget,rule=limitRule;
  const field=(id,key)=>limitMode==='set'?Number($(id).value):limitMode==='block'?(rule?.[key]||0):0;
  const data={ip,up:field('rateUp','up'),down:field('rateDown','down'),quota:field('quota','quota'),blocked:limitMode==='block',password:$('limitPassword').value};
  if(limitMode==='set'&&!data.up&&!data.down&&!data.quota){$('limitError').textContent='请填写至少一项限制，或选择「解除全部」。';return}
@@ -98,9 +94,10 @@ $('limitForm').onsubmit=async e=>{
  try{
   const {policy}=await api('ip-limit',data);
   if(!state)return;
-  if(policy)state.limits[ip]=policy;else delete state.limits[ip];
+  if(detailRow?.ip===ip)detailRow.rule=policy;
+  if(tab==='overview')sources.load(true);
   if(limitTarget===ip)$('limitDialog').close();
-  renderIPs();toast(policy?'已更新 '+ip+' 的限制':'已解除 '+ip+' 的限制');await refresh();
+  toast(policy?'已更新 '+ip+' 的限制':'已解除 '+ip+' 的限制');await refresh();
  }catch(err){if(limitTarget===ip)$('limitError').textContent=err.message}
  finally{$('limitCommit').disabled=false}
 };
@@ -135,7 +132,7 @@ function records(id,section,endpoint,sizes,draw){
    current=result.page;anchor=result.anchor;
    const scroller=root.nextElementSibling.querySelector('.scroll');
    const offset=manual?0:scroller?.scrollTop||0;
-   paint(result);draw(result.rows,filters);
+   paint(result);draw(result.rows,filters,result);
    const updated=root.nextElementSibling.querySelector('.scroll');
    if(updated)updated.scrollTop=offset;
    if(manual)jump.value='';
@@ -143,7 +140,7 @@ function records(id,section,endpoint,sizes,draw){
    if(seq===sequence&&state&&tab===section&&(manual||!count.textContent)){
     if(section==='history')$('filterError').textContent=e.message;
     else if(manual)toast(e.message);
-    else count.textContent='暂时无法读取操作记录';
+    else count.textContent=section==='overview'?'暂时无法读取来源 IP':'暂时无法读取操作记录';
    }
   }finally{if(seq===sequence)pending=false}
  }
@@ -167,7 +164,8 @@ const visits=records('history','history','search',[50,20,100,200],(data,filters)
  display(table(['时间','来源 IP','协议','目标域名或 IP','端口'],rows,empty),'visits');
 });
 const renderHistory=visits.load;
-$('search').oninput=renderIPs;
+const sources=records('ip','overview','ips',[10,20,50],paintIPs);
+$('search').oninput=()=>sources.query({q:$('search').value.trim()},250);
 const form=$('filters');
 function searchVisits(wait=0){
  if(!form.checkValidity())return;
@@ -193,9 +191,10 @@ function render(){const s=state,i=s.info,locked=!!(s.busy||s.preview||!s.last);
  $('stopVpn').disabled=locked||!i.present||!!i.stopped;
  $('restartVpn').disabled=locked||!i.active;
  const sum=p=>s.days.reduce((n,[d,u,v])=>n+(d.startsWith(p)?u+v:0),0);
- $('today').innerHTML=metric(sum(s.today));$('month').innerHTML=metric(sum(s.today.slice(0,7)));$('online').textContent=new Set(s.live.map(r=>r.ip)).size;$('connections').textContent=s.live.length;$('total').textContent=`已记录 ${s.ips.length} 个来源 IP`;
+ $('today').innerHTML=metric(sum(s.today));$('month').innerHTML=metric(sum(s.today.slice(0,7)));$('online').textContent=s.online;$('connections').textContent=s.connections;
  $('sync').textContent=[`最近采样 ${clock(s.last)} · 北京时间`,s.error,s.journal].filter(Boolean).join(' · ');
- if(tab==='overview'){renderIPs();plot()}
+ $('limitsError').hidden=!s.limitsError;$('limitsError').textContent=s.limitsError;
+ if(tab==='overview'){sources.load();plot()}
  if(tab==='history')renderHistory();
  $('lognote').textContent=i.logging?'已开启 · 仅保存采集期间可识别的目标地址':'已关闭 · 可查看保留期内的历史记录';
  $('details').textContent=`my-vpn.service　·　内存 ${size(Number(i.memory)||0)}　·　上次启动 ${i.since||'—'}`;
@@ -205,6 +204,7 @@ function render(){const s=state,i=s.info,locked=!!(s.busy||s.preview||!s.last);
  if(tab==='manage')audits.load();
 }
 async function detail(ip){const d=await api('ip?ip='+encodeURIComponent(ip));if(ip!==selected)return;
+ detailRow=d;
  const last=d.days[0],first=d.days.at(-1);$('iptitle').textContent=ip;
  display(`<p>首次观测 ${clock(first?.[4])}　·　最近观测 ${clock(last?.[5])}　·　观测连接 ${d.days.reduce((n,x)=>n+x[3],0)} 次</p><h3>当前连接</h3>`+table(['来源端口','往返延迟','连接上传','连接下载','上传速率','下载速率'],d.live.map(x=>[x.port,x.rtt?x.rtt+' ms':'—',size(x.up),size(x.down),size(x.tx)+'/s',size(x.rx)+'/s']),'目前没有活跃连接')+'<h3>每日流量</h3>'+table(['日期','上传','下载','合计','观测连接'],d.days.map(([t,u,v,n])=>[t,size(u),size(v),size(u+v),n]))+'<h3>常用目标 · 按记录次数</h3>'+table(['域名或 IP','次数','最近访问'],d.hosts.map(([h,n,t])=>[esc(h),n,clock(t)]))+'<h3>最近访问 · 最多 200 条</h3>'+table(['时间','来源端口','协议','目标地址','端口'],d.visits.map(([ts,p,proto,h,t])=>[clock(ts),p,esc(proto),esc(h),t])),'ipdata');
  if(!$('detail').open){$('detail').showModal();$('ipdata').scrollTop=0}
@@ -249,4 +249,4 @@ async function refresh(){
  }finally{busy=false}
 }
 refresh();
-setInterval(()=>{if(csrf&&!document.hidden)refresh()},5000);
+setInterval(()=>{if(csrf&&!document.hidden)refresh()},2000);

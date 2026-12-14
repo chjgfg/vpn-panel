@@ -52,6 +52,9 @@
 .pages button{padding:5px 9px;min-width:32px}
 .pages button[aria-current]{background:var(--green);border-color:var(--green);color:white}
 .pages span{padding:0 2px}
+#ips .scroll{max-height:55vh;overscroll-behavior:contain}
+#ips th{position:sticky;top:0;z-index:1}
+#ips th:last-child{z-index:2}
 #visits .scroll{max-height:60vh;overscroll-behavior:contain}
 #visits th{position:sticky;top:0;z-index:1}
 #audit .scroll{max-height:360px}

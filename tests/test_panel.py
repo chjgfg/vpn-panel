@@ -25,10 +25,44 @@ class Stats(unittest.TestCase):
             self.db.sample(ts,{self.key:(up,down,1)}, {})
         self.db.sample(1006,{}, {})
         self.db.sample(1008,{(self.ip,1234,'new'):(9,11,2)}, {})
-        self.assertEqual(self.db.snapshot(now=1008)['ips'][0][1:4],(12,19,2))
+        row=self.db.ip_page({},now=1008)['rows'][0]
+        self.assertEqual((row['up'],row['down'],row['count']),(12,19,2))
         self.db.prev=None
         self.db.sample(1010,{self.key:(400,500,1)}, {})
-        self.assertEqual(self.db.snapshot(now=1010)['ips'][0][1:3],(12,19))
+        row=self.db.ip_page({},now=1010)['rows'][0]
+        self.assertEqual((row['up'],row['down']),(12,19))
+    def test_ip_pages(self):
+        now=history.boundary('2026-12-02')
+        ips=[f'192.0.2.{i}' for i in range(1,24)]
+        self.db.db.executemany('INSERT INTO daily VALUES(?,?,?,?,?,?,?)',
+            [('2026-12-01',ip,1,2,1,now-100,now-100+i) for i,ip in enumerate(ips)])
+        self.db.db.execute('INSERT INTO daily VALUES(?,?,?,?,?,?,?)',('2026-11-30',ips[0],10,20,2,1,2))
+        for ip in (ips[0],'2001:db8::a'):
+            self.db.db.execute('INSERT INTO ip_limits VALUES(?,1,2,3,1)',(ip,))
+        self.db.sample(now,{}, {})
+        self.db.sample(now+2,{(ip,i,str(i)):(4,5,1) for i,ip in enumerate([ips[0],ips[1],ips[0]])}, {})
+        def query(**args):return self.db.ip_page(args,now=now+2)
+        first=query()
+        self.assertEqual((first['total'],first['size'],len(first['rows'])),(24,10,10))
+        top=first['rows'][0]
+        self.assertEqual((top['ip'],top['online'],top['up'],top['down'],top['today'],top['used']),
+                         (ips[0],2,19,32,18,21))
+        self.assertTrue(top['rule']['blocked'])
+        self.assertEqual([r['ip'] for r in first['rows'][:3]], [ips[0],ips[1],ips[-1]])
+        last=query(page=999)
+        self.assertEqual((last['page'],len(last['rows'])),(3,4))
+        self.assertEqual(len({r['ip'] for res in (first,query(page=2),last) for r in res['rows']}),24)
+        found=query(q=' DB8::A ',page=3)
+        self.assertEqual((found['allTotal'],found['total'],found['page']),(24,1,1))
+        self.assertEqual(found['rows'][0]['used'],0)
+        self.assertTrue(found['rows'][0]['rule']['blocked'])
+        self.assertEqual(query(q='%')['rows'],[])
+        self.assertEqual(len(query(size=20)['rows']),20)
+        detail=self.db.snapshot(ips[0],now=now+2)
+        self.assertEqual((detail['used'],detail['rule']),(top['used'],top['rule']))
+        for args in [dict(page=False),dict(page=0),dict(size=1),dict(q=[]),dict(q='a'*65)]:
+            with self.assertRaises(ValueError):query(**args)
+
     def test_access(self):
         e=m.access('2026/12/13 01:00:00 from tcp:192.0.2.12:54321 accepted tcp:example.com:443 [x -> y]')
         self.assertEqual(e,(self.ip,54321,'tcp','example.com',443))
@@ -462,6 +496,7 @@ class Http(unittest.TestCase):
 
     def test_boundaries(self):
         self.assertEqual(self.req('/api/status')[0].status,401)
+        self.assertEqual(self.req('/api/ips',{})[0].status,401)
         r,b=self.req('/api/login',{'password':self.cfg['PANEL_PASSWORD']})
         self.assertEqual(r.status,200)
         self.assertIn('Path=/'+self.cfg['PANEL_PREFIX']+'/;',r.getheader('Set-Cookie'))
@@ -472,7 +507,11 @@ class Http(unittest.TestCase):
         self.assertNotIn(self.cfg['PANEL_PASSWORD'].encode(),self.req('/api/status')[1])
         self.assertEqual(self.req('/api/action',{'action':'pause'})[0].status,403)
         self.assertEqual(self.req('/api/audit',{})[0].status,403)
+        self.assertEqual(self.req('/api/ips',{})[0].status,403)
+        self.assertTrue({'ips','live','limits'}.isdisjoint(json.loads(self.req('/api/status')[1])))
         self.headers['X-CSRF']=json.loads(b)['csrf']
+        self.assertEqual(json.loads(self.req('/api/ips',{})[1])['size'],10)
+        self.assertEqual(self.req('/api/ips',{'size':500})[0].status,400)
         self.assertEqual(json.loads(self.req('/api/audit',{})[1])['size'],5)
         self.assertEqual(self.req('/api/audit',{'size':500})[0].status,400)
         self.assertEqual(self.req('/api/search',{'port':'70000'})[0].status,400)

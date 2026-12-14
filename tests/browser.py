@@ -87,6 +87,67 @@ def check_polling(page,app):
     print('Edge PASS · silent polling, detail failure, 5 action dialogs, busy lock, automatic recovery')
 
 
+def check_ip_pages(page,app):
+    db=app.store
+    now=int(time.time())
+    with db.lock,db.db:
+        db.db.executemany('INSERT INTO daily VALUES(?,?,?,?,?,?,?)',
+            [(monitor.day(now),f'203.0.113.{i}',1024,1024,1,now-600,now-600+i) for i in range(100,122)])
+        db.db.execute("INSERT INTO ip_limits VALUES('2001:db8::a',2,8,10,1)")
+    page.evaluate('refresh()')
+    rows=page.locator('#ips tbody tr')
+    count=page.locator('#ipPager .count')
+    expect(count).to_have_text('共 26 条 · 1 / 3 页')
+    expect(rows).to_have_count(10)
+    expect(rows.first).to_contain_text('192.0.2.17')
+    page.click('#ipPager [data-page="2"]')
+    expect(count).to_have_text('共 26 条 · 2 / 3 页')
+    page.fill('#ipPager input','3')
+    with page.expect_request('**/api/status',timeout=3500):pass
+    start=time.monotonic()
+    with page.expect_request('**/api/status',timeout=3500):pass
+    elapsed=time.monotonic()-start
+    assert 1.5<elapsed<3,elapsed
+    with page.expect_response('**/api/ips',timeout=3500) as response:pass
+    assert response.value.request.post_data_json['page']==2
+    expect(count).to_have_text('共 26 条 · 2 / 3 页')
+    assert page.input_value('#ipPager input')=='3'
+    page.click('#ipPager form button')
+    expect(rows).to_have_count(6)
+    rows.first.locator('.ip-tools .ip').click()
+    page.click('#detailLimit')
+    expect(page.locator('#monthUsed')).to_have_text('本月已用 2.00 KB')
+    page.click('#limitCancel');page.click('#closeDetail')
+    page.fill('#search','192.0.2.17')
+    expect(rows).to_have_count(1)
+    expect(page.locator('#total')).to_have_text('已记录 26 个来源 IP')
+    page.click('[data-tab=history]')
+    page.fill('#find','198.51.100.86')
+    page.locator('#visits [data-ip="198.51.100.86"]').first.click()
+    page.click('#detailLimit')
+    expect(page.locator('#limitIP')).to_have_text('198.51.100.86')
+    assert page.inner_text('#monthUsed')!='本月已用 0 B'
+    page.click('#limitCancel');page.click('#closeDetail')
+    page.click('[data-tab=overview]')
+    page.fill('#search','DB8::A')
+    expect(rows.first).to_contain_text('已禁用')
+    rows.first.locator('[data-limit]').click()
+    expect(page.locator('#limitIP')).to_have_text('2001:db8::a')
+    page.click('[data-mode=set]')
+    assert page.input_value('#rateDown')=='8'
+    page.click('#limitCancel')
+    page.fill('#search','unmatched');expect(rows).to_have_count(0)
+    page.fill('#search','');expect(rows).to_have_count(10)
+    page.select_option('#ipPager select','20');expect(rows).to_have_count(20)
+    page.set_viewport_size({'width':390,'height':740})
+    assert page.evaluate('document.body.scrollWidth<=innerWidth')
+    page.locator('#ipPager').get_by_text('下一页').click()
+    expect(rows).to_have_count(6)
+    page.select_option('#ipPager select','10');expect(rows).to_have_count(10)
+    page.set_viewport_size({'width':1340,'height':1080})
+    print(f'Edge PASS · 26 IPs, page retention, search, jump, details, limits, mobile, polling {elapsed:.2f}s')
+
+
 def check_pagination(page,app):
     db=app.store
     for i in range(27):db.audit('操作 '+str(i),'已完成')
@@ -195,6 +256,8 @@ def main():
         with patch.object(app,'operate',return_value=(409,'测试操作未执行')) as operation:
             check_polling(page,app)
             operation.assert_called_once()
+        page.click('[data-tab=overview]')
+        check_ip_pages(page,app)
         page.set_viewport_size({'width':390,'height':844})
         for t in ('manage','history','overview'):
             page.click('[data-tab='+t+']');assert page.evaluate('document.body.scrollWidth <= innerWidth'),t

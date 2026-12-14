@@ -9,7 +9,7 @@
 <section id="overview">
 <div class="metrics"><article><label>今日流量</label><strong id="today"></strong><small>上传 + 下载 · 北京时间</small></article><article><label>本月累计</label><strong id="month"></strong><small>仅含开始采样后的数据</small></article><article><label>在线来源 IP</label><strong id="online"></strong><small id="total"></small></article><article><label>活跃连接</label><strong id="connections"></strong><small>入站 TCP · 端口 443</small></article></div>
 <article class="graph"><div class="row"><h2>流量趋势</h2><div class="switch"><button id="real" class="selected">实时</button><button id="week">近 7 天</button><button id="monthView">近 30 天</button></div></div><p id="legend"></p><canvas id="plot" aria-label="上传和下载趋势图"></canvas></article>
-<article><div class="row"><h2>来源 IP <span id="ipcount"></span></h2><input id="search" type="search" placeholder="搜索 IP 地址" aria-label="搜索 IP 地址"></div><p id="limitsError" hidden role="alert"></p><div id="ips"></div></article>
+<article><div class="row"><h2>来源 IP <span id="ipcount"></span></h2><input id="search" type="search" maxlength="64" placeholder="搜索 IP 地址" aria-label="搜索 IP 地址"></div><p id="limitsError" hidden role="alert"></p><div id="ipPager" class="pager" role="group" aria-label="来源 IP 分页"></div><div id="ips"></div></article>
 <p class="note">每 2 秒采样一次，上传和下载以客户端为准。短连接可能漏计，来源 IP 包括未完成代理认证的 TCP 连接。同一公网 IP 下的设备会合并显示。</p>
 </section>
 <section id="history" hidden>
